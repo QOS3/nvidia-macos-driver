@@ -3968,6 +3968,22 @@ static nvk_cmdbuf *nvmtl_hz_blit_open(NVMTLCommandBuffer *cb, id src, id dst) {
     if (!_begun) { nvlog("encoder: the render pass could not RESUME before a draw that reads a linear attachment - the rest of this encoder is not drawn"); return NO; }
     return YES;
 }
+- (BOOL)nvmtlLinShadowSyncOutRestart:(uint32_t)syncMask {
+    if (!_begun || !_linShadowBegun || !syncMask) return YES;
+    uint32_t keep = 0;
+    for (uint32_t i = 0; i < _passSig.ncol; i++) if (_passSig.cfmts[i]) keep |= NVMTL_LOAD_COLOUR(i);
+    if (_passSig.has_depth) keep |= NVMTL_LOAD_DEPTH;
+    if (_ps && _ps->_p.has_stencil) keep |= NVMTL_LOAD_STENCIL;
+    const BOOL visibility = _visActive || _visPending;
+    [self nvmtlCloseVisibility];
+    nvmtl_vk_cmd_end_render(&_cb->_c);
+    nvmtl_vk_linshadow_sync_out(&_cb->_c, &_pass, syncMask, _linOrigCol, _linOrigLevel, _linOrigLayer);
+    _begun = NO; _pass.load |= keep; _load |= keep; _visPending = visibility;
+    NVMTLRenderPipelineState *resume = _ps;
+    if (resume) [self setRenderPipelineState:resume];
+    if (!_begun) { nvlog("encoder: the render pass could not RESUME after linshadow sync-out - the rest of this encoder is not drawn"); return NO; }
+    return YES;
+}
 - (void)nvmtlHzRestart:(BOOL)forceFull {
     if (forceFull) _hzFull = YES;
     if (!_begun) return;
@@ -4373,7 +4389,11 @@ static NSDictionary *nvmtl_px_sig_to_dict(uint16_t mask, const nvmtl_px_sampler_
         _lastRetainedPs = selected;
     }
     if (selected->_p.fetch_copy && _begun && ![self nvmtlFetchCopy:&selected->_p]) return NO;
-    if ((selected->_p.fetch_mask & _surfColMask) && _begun && ![self nvmtlSurfaceFetchRestart]) return NO;
+    const uint32_t syncMask = _selfSampleSyncMask & _linShadowActive;
+    if (syncMask && _begun && ![self nvmtlLinShadowSyncOutRestart:syncMask]) return NO;
+    const uint32_t activeFetch = selected->_p.fetch_mask & _colPresentMask;
+    const uint32_t needSurfRestart = (activeFetch | _selfSampleColMask) & _surfColMask;
+    if (needSurfRestart && _begun && ![self nvmtlSurfaceFetchRestart]) return NO;
     nvmtl_vk_cmd_bind_pipeline(&_cb->_c,&selected->_p);
     if (_psFnFor != _ps) {
         _psFnFor = _ps;
@@ -4383,6 +4403,8 @@ static NSDictionary *nvmtl_px_sig_to_dict(uint16_t mask, const nvmtl_px_sampler_
     nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   _psVF, _vbufAt, _vbufOff);
     nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, _psFF, _fbufAt, _fbufOff);
     nvmtl_vk_cmd_bind_set(&_cb->_c,&selected->_p);
+    if (_selfSampleColMask && !needSurfRestart && !syncMask && !activeFetch && _begun)
+        nvmtl_vk_cmd_self_sample_barrier(&_cb->_c);
     return YES;
 }
 - (BOOL)nvmtlSamplePositionError:(NSString *)message {
@@ -4421,7 +4443,10 @@ static NSDictionary *nvmtl_px_sig_to_dict(uint16_t mask, const nvmtl_px_sampler_
     uint32_t load = 0, w = UINT32_MAX, h = UINT32_MAX; BOOL any = NO;
     const uint32_t NL = d.renderTargetArrayLength > 1 ? (uint32_t)d.renderTargetArrayLength : 1u;
     _surfColMask = 0;
-    _linShadowMask = 0; _linShadowActive = 0; _linStoreMask = 0; _linShadowBegun = NO; _linShadowDirty = NO;
+    _linShadowMask = 0; _linShadowActive = 0; _linStoreMask = 0; _colPresentMask = 0;
+    _linShadowBegun = NO; _linShadowDirty = NO;
+    _selfSampleColMask = 0; _selfSampleSyncMask = 0; _fSelfCount = 0; _vSelfCount = 0; _nLinPend = 0;
+    memset(_fSelfCol, 0, sizeof _fSelfCol); memset(_vSelfCol, 0, sizeof _vSelfCol);
     uint32_t linPresentMask = 0, linAlignedMask = 0, linEligibleMask = 0;
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
         MTLRenderPassColorAttachmentDescriptor *ca = d.colorAttachments[i];
@@ -4530,6 +4555,7 @@ static NSDictionary *nvmtl_px_sig_to_dict(uint16_t mask, const nvmtl_px_sampler_
         const int fbOn = nvmtl_vk_fbfetch_on();
         const int lsOn = nvmtl_vk_linshadow_on();
         const uint32_t linMask = _surfColMask;
+        _colPresentMask = linPresentMask;
         _linShadowMask = nvmtl_linshadow_needed_mask(linMask, linAlignedMask, linPresentMask, linEligibleMask, hasDs, fbOn, lsOn);
         _surfColMask = nvmtl_linshadow_fallback_mask(linMask, linAlignedMask, linPresentMask, _linShadowMask, hasDs, fbOn);
     }
@@ -4687,6 +4713,16 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
             _linShadowBegun = (_linShadowActive != 0);
             const uint32_t missed = _linShadowMask & ~_linShadowActive;
             if (missed) _surfColMask |= missed;
+            if (_linShadowBegun && _nLinPend) {
+                uint32_t np = _nLinPend;
+                struct { uint8_t set, slot; NVMTLTexture * __unsafe_unretained tex; } saved[16];
+                memcpy(saved, _linPend, np * sizeof saved[0]);
+                _nLinPend = 0;
+                for (uint32_t q = 0; q < np; q++) {
+                    if (saved[q].set == NVMTL_SET_FRAGMENT) [self setFragmentTexture:saved[q].tex atIndex:saved[q].slot];
+                    else [self setVertexTexture:saved[q].tex atIndex:saved[q].slot];
+                }
+            }
         }
         _cb->_c.hz_force_full = _hzFull; _cb->_c.hz_att_skip = _hzAttSkip;
         if (nvmtl_vk_cmd_begin_pass(&_cb->_c, &_pass, &p->_p)) {
@@ -4788,18 +4824,109 @@ static inline void *nvmtl_tex_fast_sampleview(NVMTLTexture * __unsafe_unretained
         return nt->_ownView ? nt->_ownView : img->view;
     return [nt nvsampleview];
 }
+static inline void nvmtl_recompute_self_sample(NVMTLRenderCommandEncoder * __unsafe_unretained enc) {
+    uint32_t cm = 0, sm = 0;
+    if (enc->_fSelfCount) {
+        for (uint32_t k = 0; k < 128; k++) {
+            const uint8_t v = enc->_fSelfCol[k];
+            if (!v) continue;
+            const uint32_t bit = 1u << ((v & 0x7fu) - 1u);
+            if (v & 0x80u) sm |= bit; else cm |= bit;
+        }
+    }
+    if (enc->_vSelfCount) {
+        for (uint32_t k = 0; k < 128; k++) {
+            const uint8_t v = enc->_vSelfCol[k];
+            if (!v) continue;
+            const uint32_t bit = 1u << ((v & 0x7fu) - 1u);
+            if (v & 0x80u) sm |= bit; else cm |= bit;
+        }
+    }
+    enc->_selfSampleColMask = cm;
+    enc->_selfSampleSyncMask = sm;
+}
+static inline void nvmtl_record_self_sample(NVMTLRenderCommandEncoder * __unsafe_unretained enc, NSUInteger idx, uint32_t stage, uint8_t code) {
+    if (idx >= 128) return;
+    uint8_t *arr = (stage == NVMTL_SET_FRAGMENT) ? enc->_fSelfCol : enc->_vSelfCol;
+    uint32_t *cnt = (stage == NVMTL_SET_FRAGMENT) ? &enc->_fSelfCount : &enc->_vSelfCount;
+    const uint8_t prev = arr[idx];
+    if (prev == code) return;
+    if (!prev && code) (*cnt)++;
+    else if (prev && !code && *cnt) (*cnt)--;
+    arr[idx] = code;
+    nvmtl_recompute_self_sample(enc);
+}
+static inline void nvmtl_lin_pend_set(NVMTLRenderCommandEncoder * __unsafe_unretained enc, uint32_t stage, NSUInteger idx, NVMTLTexture * __unsafe_unretained tex) {
+    if (idx >= 128) return;
+    for (uint32_t q = 0; q < enc->_nLinPend; q++) {
+        if (enc->_linPend[q].set == (uint8_t)stage && enc->_linPend[q].slot == (uint8_t)idx) {
+            if (tex) { enc->_linPend[q].tex = tex; return; }
+            enc->_linPend[q] = enc->_linPend[--enc->_nLinPend];
+            return;
+        }
+    }
+    if (tex && enc->_nLinPend < 16) {
+        enc->_linPend[enc->_nLinPend].set = (uint8_t)stage;
+        enc->_linPend[enc->_nLinPend].slot = (uint8_t)idx;
+        enc->_linPend[enc->_nLinPend].tex = tex;
+        enc->_nLinPend++;
+    }
+}
+static inline BOOL nvmtl_check_self_sample(NVMTLRenderCommandEncoder * __unsafe_unretained enc, NVMTLTexture * __unsafe_unretained nt,
+                                           NSUInteger idx, uint32_t stage, nvk_image **ioImg, void **ioView) {
+    uint8_t code = 0;
+    BOOL redir = NO;
+    nvk_image *const orig = *ioImg;
+    uint32_t m = enc->_colPresentMask;
+    while (m) {
+        const uint32_t c = (uint32_t)__builtin_ctz(m);
+        m &= m - 1u;
+        const uint32_t bit = 1u << c;
+        if (enc->_linShadowBegun && (enc->_linShadowActive & bit) && orig == enc->_linOrigCol[c]) {
+            int ta8 = 0;
+            const uint32_t tvk = nvmtl_tex_attach_vkfmt(nt, &ta8);
+            const BOOL directOk = (!nt->_swzView && ta8 == 0 && (!tvk || tvk == enc->_pass.col[c]->fmt) &&
+                                   nt->_baseLevel == enc->_linOrigLevel[c] && nt->_baseSlice == enc->_linOrigLayer[c] &&
+                                   (!nt->_ownView || nt->_mips == 1));
+            if (directOk && enc->_pass.col[c] && enc->_pass.colview[c]) {
+                *ioImg = enc->_pass.col[c];
+                *ioView = enc->_pass.colview[c];
+                redir = YES;
+                code = (uint8_t)(1u + c);
+            } else {
+                code = (uint8_t)(0x80u | (1u + c));
+            }
+            break;
+        }
+        if (orig == enc->_pass.col[c]) {
+            code = (uint8_t)(1u + c);
+            if (!enc->_linShadowBegun && (enc->_linShadowMask & bit)) nvmtl_lin_pend_set(enc, stage, idx, nt);
+            break;
+        }
+    }
+    if (!code && !enc->_linShadowBegun && enc->_nLinPend) nvmtl_lin_pend_set(enc, stage, idx, nil);
+    nvmtl_record_self_sample(enc, idx, stage, code);
+    return redir;
+}
 - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
     NVMTLTexture * __unsafe_unretained nt = (__bridge NVMTLTexture *)(__bridge void *)t;
-    if (!nt) { nvlog("setVertexTexture: nil at index %lu", (unsigned long)i); return; }
+    if (!nt) {
+        nvmtl_record_self_sample(self, i, NVMTL_SET_VERTEX, 0);
+        if (!_linShadowBegun && _nLinPend) nvmtl_lin_pend_set(self, NVMTL_SET_VERTEX, i, nil);
+        nvlog("setVertexTexture: nil at index %lu", (unsigned long)i);
+        return;
+    }
     nvmtl_retain_resource(_cb, nt);
     NVMTLTexture * __unsafe_unretained rt = nil;
     nvk_image *img = nvmtl_tex_fast_nvi(nt, &rt);
-    if (rt->_surf) nvmtl_surface_in_for_cb(_cb, nt);
+    void *sview = nvmtl_tex_fast_sampleview(nt, img);
+    const BOOL redir = nt->_tbView ? NO : nvmtl_check_self_sample(self, nt, i, NVMTL_SET_VERTEX, &img, &sview);
+    if (!redir && rt->_surf) nvmtl_surface_in_for_cb(_cb, nt);
     const int ut = nvmtl_hz_untracked_tex(nt);
     if (nt->_tbView) nvmtl_hz_bind_texel(&_cb->_c, img, ut, NVMTL_SET_VERTEX, (uint32_t)i, nt->_tbView, nt->_tbStorage);
     else {
-        if (nvmtl_hz_bind_texture(&_cb->_c, img, ut, NVMTL_SET_VERTEX, (uint32_t)i, nvmtl_tex_fast_sampleview(nt, img))) nvlog("setVertexTexture: bind FAILED");
-        nvmtl_hz_bind_storage(&_cb->_c, img, ut, NVMTL_SET_VERTEX, (uint32_t)i, nt->_stex ? [nt nvview] : NULL);
+        if (nvmtl_hz_bind_texture(&_cb->_c, img, ut, NVMTL_SET_VERTEX, (uint32_t)i, sview)) nvlog("setVertexTexture: bind FAILED");
+        nvmtl_hz_bind_storage(&_cb->_c, img, ut, NVMTL_SET_VERTEX, (uint32_t)i, (!redir && nt->_stex) ? [nt nvview] : NULL);
     }
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
@@ -4842,21 +4969,28 @@ static inline void *nvmtl_tex_fast_sampleview(NVMTLTexture * __unsafe_unretained
 }
 - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
     NVMTLTexture * __unsafe_unretained nt = (__bridge NVMTLTexture *)(__bridge void *)t;
-    if (!nt) { nvlog("setFragmentTexture: nil at index %lu", (unsigned long)i); return; }
+    if (!nt) {
+        nvmtl_record_self_sample(self, i, NVMTL_SET_FRAGMENT, 0);
+        if (!_linShadowBegun && _nLinPend) nvmtl_lin_pend_set(self, NVMTL_SET_FRAGMENT, i, nil);
+        nvlog("setFragmentTexture: nil at index %lu", (unsigned long)i);
+        return;
+    }
     nvmtl_retain_resource(_cb, nt);
     NVMTLTexture * __unsafe_unretained rt = nil;
     nvk_image *img = nvmtl_tex_fast_nvi(nt, &rt);
-    if (rt->_surf) {
+    void *sview = nvmtl_tex_fast_sampleview(nt, img);
+    const BOOL redir = nt->_tbView ? NO : nvmtl_check_self_sample(self, nt, i, NVMTL_SET_FRAGMENT, &img, &sview);
+    if (!redir && rt->_surf) {
         nvmtl_surface_cpu_dump(rt);
         nvmtl_surface_in_for_cb(_cb, nt);
     }
-    nvtrace("FTEX[%lu] %ux%u surf %u view %d", (unsigned long)i, img->w, img->h,
-            rt->_surf ? (unsigned)IOSurfaceGetID(rt->_surf) : 0u, nt->_parent != nil);
+    nvtrace("FTEX[%lu] %ux%u surf %u view %d redir %d", (unsigned long)i, img->w, img->h,
+            rt->_surf ? (unsigned)IOSurfaceGetID(rt->_surf) : 0u, nt->_parent != nil, (int)redir);
     const int ut = nvmtl_hz_untracked_tex(nt);
     if (nt->_tbView) nvmtl_hz_bind_texel(&_cb->_c, img, ut, NVMTL_SET_FRAGMENT, (uint32_t)i, nt->_tbView, nt->_tbStorage);
     else {
-        if (nvmtl_hz_bind_texture(&_cb->_c, img, ut, NVMTL_SET_FRAGMENT, (uint32_t)i, nvmtl_tex_fast_sampleview(nt, img))) nvlog("setFragmentTexture: bind FAILED");
-        nvmtl_hz_bind_storage(&_cb->_c, img, ut, NVMTL_SET_FRAGMENT, (uint32_t)i, nt->_stex ? [nt nvview] : NULL);
+        if (nvmtl_hz_bind_texture(&_cb->_c, img, ut, NVMTL_SET_FRAGMENT, (uint32_t)i, sview)) nvlog("setFragmentTexture: bind FAILED");
+        nvmtl_hz_bind_storage(&_cb->_c, img, ut, NVMTL_SET_FRAGMENT, (uint32_t)i, (!redir && nt->_stex) ? [nt nvview] : NULL);
         if (!nt->_stex && (((nt->_usage ? nt->_usage : rt->_usage) & MTLTextureUsageShaderWrite) != 0)) {
             // a fragment shader writing a texture that has no storage view writes the dummy: say which texture, once per shape
             // OpenGL rebinds every texture before each draw, and its textures carry ShaderWrite: this runs thousands of times

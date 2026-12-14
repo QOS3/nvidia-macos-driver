@@ -62,8 +62,17 @@ def main() -> int:
 
     m_bind = re.search(r"- \(BOOL\)nvmtlBindSamplerPipeline \{(.*?)\n\}", obj_m, re.S)
     bind_body = m_bind.group(1) if m_bind else ""
-    check("nvmtlBindSamplerPipeline triggers nvmtlSurfaceFetchRestart before binding fetch pipeline",
-          "(selected->_p.fetch_mask & _surfColMask) && _begun && ![self nvmtlSurfaceFetchRestart]" in bind_body)
+    check("nvmtlBindSamplerPipeline triggers nvmtlSurfaceFetchRestart for unshadowed linear fetch or self-sample",
+          "(activeFetch | _selfSampleColMask) & _surfColMask" in bind_body and
+          "![self nvmtlSurfaceFetchRestart]" in bind_body and
+          "nvmtl_vk_cmd_self_sample_barrier" in bind_body)
+    check("nvmtl_check_self_sample redirects self-sampled shadowed linear attachment to active optimal shadow",
+          "nvmtl_check_self_sample(" in obj_m and
+          "orig == enc->_linOrigCol[c]" in obj_m and
+          "*ioView = enc->_pass.colview[c];" in obj_m)
+    check("nvmtl_vk.c filters dead [[color(n)]] reads via nvmtl_spirv_live_fetch_mask",
+          "nvmtl_spirv_live_fetch_mask(" in vk_c and
+          "p->fetch_mask & c->pass_col_mask" in vk_c)
 
     # 2. Sleep/wake fixes in NVRMFB, NVRM, and nvmtl-boost
     m_grant = re.search(r"bool NVRMNVDAFramebuffer::vramGrant\(struct NVRMVramRequest \*r\)\n\{(.*?)\n\}", fb_cpp, re.S)

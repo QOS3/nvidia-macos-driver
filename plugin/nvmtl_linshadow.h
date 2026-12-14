@@ -50,23 +50,29 @@ static inline int nvmtl_linshadow_nvk_direct_linear(uint32_t linear_mask, uint32
     return 1;
 }
 
-/* Returns bitmask of linear color attachments that should be backed by a per-pass optimal shadow. */
+/* Returns bitmask of linear color attachments that should be backed by a per-pass optimal shadow.
+ * Needed whenever NVK would divert to linear_tiled_shadows[] (even when fbfetch_on == 0!),
+ * because Core Animation's rounded-corner shader (Tbds) self-samples col0 via setFragmentTexture:col0
+ * inside the same render pass — reading stale linear planes[] if NVK diverted writes to tiled shadows. */
 static inline uint32_t nvmtl_linshadow_needed_mask(uint32_t linear_mask, uint32_t aligned128_mask,
                                                    uint32_t present_mask, uint32_t eligible_mask,
                                                    int has_ds, int fbfetch_on, int linshadow_on)
 {
-    if (!fbfetch_on || !linshadow_on || !linear_mask) return 0;
+    (void)fbfetch_on;
+    if (!linshadow_on || !linear_mask) return 0;
     if (nvmtl_linshadow_nvk_direct_linear(linear_mask, aligned128_mask, present_mask, has_ds)) return 0;
     return linear_mask & eligible_mask;
 }
 
 /* Returns bitmask of remaining linear color attachments that still need per-draw nvmtlSurfaceFetchRestart
- * (only when NVK uses linear_tiled_shadows[] AND the attachment is not covered by a per-pass shadow). */
+ * (when NVK uses linear_tiled_shadows[] AND the attachment is not covered by a per-pass shadow —
+ * needed for both [[color(n)]] framebuffer fetch and in-pass self-sampling via setFragmentTexture:). */
 static inline uint32_t nvmtl_linshadow_fallback_mask(uint32_t linear_mask, uint32_t aligned128_mask,
                                                      uint32_t present_mask, uint32_t shadow_mask,
                                                      int has_ds, int fbfetch_on)
 {
-    if (!fbfetch_on || !linear_mask) return 0;
+    (void)fbfetch_on;
+    if (!linear_mask) return 0;
     if (nvmtl_linshadow_nvk_direct_linear(linear_mask, aligned128_mask, present_mask, has_ds)) return 0;
     return linear_mask & ~shadow_mask;
 }

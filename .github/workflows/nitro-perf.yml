@@ -73,6 +73,7 @@ jobs:
             test_dset_cache.c \
             test_dyn_state_dedup.c \
             test_fetch_copy_pool.c \
+            test_fetch_liveness.c \
             test_linshadow.c \
             test_surface_fetch_restart.py \
             test_nvrm_boost_async.py \

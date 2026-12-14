@@ -57,8 +57,9 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
     uint64_t shape_identity;
     uint32_t lin;
     uint64_t tbm[2][4]; uint32_t tbany;
-    uint32_t fetch_mask;   /* colour attachments the fragment shader reads ([[color(n)]], set 3 binding 192+n) */
-    uint32_t fetch_zero;   /* framebuffer fetch is off but the fragment shader reads [[color(n)]]: set 3 holds the dummy image */
+    uint32_t fetch_mask;   /* live colour attachments the fragment shader actually uses (nvmtl_fetch_liveness.h) */
+    uint32_t fetch_decl;   /* declared [[color(n)]] bindings (set 3 binding 192+n) in the SPIR-V module */
+    uint32_t fetch_zero;   /* framebuffer fetch is off or all declared [[color(n)]] reads are dead: set 3 holds dummy */
     uint32_t fetch_copy;   /* the colour attachments it reads through copies (fetch off, NVMTL_FETCH_COPY): nvmtl_fetch_copy.h */
     uint32_t stencil_emu;  /* the fragment shader's stencil export was lowered to a per-bit discard (push constant 160) */
     uint32_t skip_draws;   /* NVMTL_SKIP_FS names this fragment shader: its draws are not recorded (hang bisection) */
@@ -95,6 +96,8 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  nvk_setref dcache[32]; unsigned ndcache, dcache_gl_uniform;
                  unsigned in_rp, occlusion_reset; uint32_t wseq;
                  void *fetchview[NVMTL_NCOL];   /* the open pass's colour views, read by [[color(n)]] framebuffer fetch */
+                 uint32_t pass_col_mask;        /* bitmask of colour attachments present in the open render pass */
+                 void *fetch_bound_set, *fetch_bound_layout; /* dedup set-3 bind across draws in a pass */
                  void *fcopyview[NVMTL_NCOL];   /* copies of the colour attachments, for fetch_copy pipelines */
                  void **fcp; unsigned nfcp, capfcp;   /* copy images this command buffer holds until it retires */
                  unsigned fetch_draw, topo;   /* the bound pipeline reads [[color(n)]] in this pass; last MTLPrimitiveType set */
@@ -397,6 +400,7 @@ void nvmtl_vk_pipeline_try_gl_uniform(const void *vs, size_t vn, const void *fs,
                                      const nvk_rt *rt, const void *vin, uint32_t samples, nvk_pipeline *base);
 int  nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p);
 int  nvmtl_vk_fetch_copy(nvk_cmdbuf *c, const nvk_pass *ps, uint32_t mask);   /* after the pass has ended: copy the colour attachments in mask */
+void nvmtl_vk_cmd_self_sample_barrier(nvk_cmdbuf *c);
 int  nvmtl_vk_fbfetch_on(void);
 int  nvmtl_vk_linshadow_on(void);
 uint32_t nvmtl_vk_linshadow_begin(nvk_cmdbuf *c, nvk_pass *ps, uint32_t mask,

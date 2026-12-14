@@ -58,9 +58,12 @@ int main(void)
     CHECK(nvmtl_linshadow_needed_mask(0x1, 0x0, 0x1, 0x1, 0, 1, 0) == 0, "NVMTL_NO_LINSHADOW=1 disables shadow");
     CHECK(nvmtl_linshadow_fallback_mask(0x1, 0x0, 0x1, 0x0, 0, 1) == 0x1, "NVMTL_NO_LINSHADOW=1 keeps restart fallback");
 
-    /* 9. fbfetch off -> neither shadow nor restart */
-    CHECK(nvmtl_linshadow_needed_mask(0x1, 0x0, 0x1, 0x1, 1, 0, 1) == 0, "fbfetch off needs 0 shadow");
-    CHECK(nvmtl_linshadow_fallback_mask(0x1, 0x0, 0x1, 0x0, 1, 0) == 0, "fbfetch off needs 0 restart");
+    /* 9. fbfetch off still shadows misaligned/depth linear attachments so in-pass self-sampling (Tbds)
+     *    sees live draws instead of stale linear planes[], while direct-linear stays zero-shadow. */
+    CHECK(nvmtl_linshadow_needed_mask(0x1, 0x0, 0x1, 0x1, 1, 0, 1) == 0x1, "fbfetch off still shadows misaligned/depth for self-sampling");
+    CHECK(nvmtl_linshadow_fallback_mask(0x1, 0x0, 0x1, 0x1, 1, 0) == 0, "shadowed misaligned/depth needs 0 restart when fbfetch off");
+    CHECK(nvmtl_linshadow_fallback_mask(0x1, 0x0, 0x1, 0x0, 1, 0) == 0x1, "unshadowed misaligned/depth keeps restart fallback for self-sampling");
+    CHECK(nvmtl_linshadow_needed_mask(0x1, 0x1, 0x1, 0x1, 0, 0, 1) == 0, "1080p direct linear stays zero-shadow when fbfetch off");
 
     /* 10. OOM partial shadow acquisition: missed bit automatically returned to fallback */
     CHECK(nvmtl_linshadow_fallback_mask(0x3, 0x0, 0x3, 0x1, 0, 1) == 0x2, "unshadowed bit 1 stays in restart fallback");

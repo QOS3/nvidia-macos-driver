@@ -30,6 +30,7 @@
 #include "nvmtl_dlss.h"
 #include "nvmtl_tex_upload.h"
 #include "nvmtl_fetch_copy.h"
+#include "nvmtl_fetch_liveness.h"
 #include "nvmtl_fcopy_pool.h"
 #include "nvmtl_linshadow.h"
 #include "nvmtl_cmd_refusal.h"
@@ -5370,6 +5371,16 @@ int nvmtl_vk_linshadow_on(void)
     }
     return on;
 }
+static int nvmtl_fetch_liveness_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *off = getenv("NVMTL_NO_FETCH_LIVENESS");
+        on = !(off && off[0] == '1');
+        if (!on) nvlog("vk: SPIR-V framebuffer-fetch dead-read liveness OFF (NVMTL_NO_FETCH_LIVENESS=1)");
+    }
+    return on;
+}
 #define NVMTL_STENCIL_EMU_OFFSET 160u   /* the translator's native::stencil_export::STENCIL_EXPORT_PUSH_OFFSET */
 /* the translator's stencil-export lowering: a push-constant block member at offset 160 (stencil emulation, see NVMTL_SEMU_DRAW) */
 uint32_t nvmtl_spirv_stencil_emu(const void *code, size_t bytes)
@@ -5411,10 +5422,18 @@ static int nvmtl_fetch_layouts_locked(void)
 }
 static void nvmtl_fetch_barrier(nvk_cmdbuf *c)
 {
-    // what the earlier draws (or triangles) of this pass wrote is what the next one reads (the pass's self-dependency)
-    VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT };
+    // what the earlier draws (or triangles) of this pass wrote is what the next one reads (the pass's self-dependency),
+    // covering both [[color(n)]] INPUT_ATTACHMENT reads and in-pass SAMPLED_IMAGE self-sampling (e.g. CA Tbds corners).
+    VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT };
     pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                           VK_DEPENDENCY_BY_REGION_BIT, 1, &mb, 0, NULL, 0, NULL);
+}
+void nvmtl_vk_cmd_self_sample_barrier(nvk_cmdbuf *c)
+{
+    if (!c || !c->in_rp) return;
+    nvmtl_fetch_barrier(c);
 }
 static VkDescriptorSet nvmtl_fetch_set_make(nvk_cmdbuf *c, uint32_t mask);
 static VkDescriptorSet nvmtl_fetch_set(nvk_cmdbuf *c, uint32_t mask)
@@ -5962,6 +5981,7 @@ static void nvmtl_bind_graphics_sets(nvk_cmdbuf *c, VkPipelineLayout layout, uin
     for (uint32_t i = 0; same && i < offset_count; i++) same = c->graphics_offsets[i] == offsets[i];
     if (same) return;
     pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, count, sets, offset_count, offsets);
+    if (c->graphics_layout != (void *)layout) { c->fetch_bound_set = NULL; c->fetch_bound_layout = NULL; }
     c->graphics_layout = (void *)layout; c->graphics_set_count = count; c->graphics_offset_count = offset_count;
     for (uint32_t i = 0; i < count; i++) c->graphics_sets[i] = (void *)sets[i];
     for (uint32_t i = 0; i < offset_count; i++) c->graphics_offsets[i] = offsets[i];
@@ -5991,19 +6011,34 @@ void nvmtl_vk_cmd_bind_set(nvk_cmdbuf *c, nvk_pipeline *p)
         /* the encoder copied the attachments just before this draw (nvmtlFetchCopy) */
         VkDescriptorSet cs = nvmtl_fcopy_set(c, p->fetch_copy);
         if (!cs) { static int said; if (said++ < 4) nvlog("vk: fetch copy set could not be made (mask 0x%x) - this draw is skipped", p->fetch_copy); c->nobind = 1; return; }
-        pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipelineLayout)p->layout, NVMTL_FETCH_SET, 1, &cs, 0, NULL);
+        if (c->fetch_bound_set != (void *)cs || c->fetch_bound_layout != p->layout) {
+            pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipelineLayout)p->layout, NVMTL_FETCH_SET, 1, &cs, 0, NULL);
+            c->fetch_bound_set = (void *)cs; c->fetch_bound_layout = p->layout;
+        }
+        return;
     }
-    if (p->fetch_zero) {
-        VkDescriptorSet zs = nvmtl_fetch_zero_set();
-        if (zs) pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipelineLayout)p->layout, NVMTL_FETCH_SET, 1, &zs, 0, NULL);
-        else { static int said; if (said++ < 4) nvlog("vk: no descriptor set for the [[color(n)]] reads of a pipeline with fetch off - they stay undefined"); }
-    }
-    if (p->fetch_mask && c->in_rp) {
-        VkDescriptorSet fs = nvmtl_fetch_set(c, p->fetch_mask);
-        if (!fs) { static int said; if (said++ < 4) nvlog("vk: framebuffer fetch set could not be made (mask 0x%x) - this draw is skipped", p->fetch_mask); c->nobind = 1; return; }
-        pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipelineLayout)p->layout, NVMTL_FETCH_SET, 1, &fs, 0, NULL);
+    const uint32_t active_fetch = (p->fetch_mask && c->in_rp) ? (p->fetch_mask & c->pass_col_mask) : 0u;
+    if (active_fetch) {
+        const uint32_t smask = p->fetch_decl ? p->fetch_decl : p->fetch_mask;
+        VkDescriptorSet fs = nvmtl_fetch_set(c, smask);
+        if (!fs) { static int said; if (said++ < 4) nvlog("vk: framebuffer fetch set could not be made (mask 0x%x) - this draw is skipped", smask); c->nobind = 1; return; }
+        if (c->fetch_bound_set != (void *)fs || c->fetch_bound_layout != p->layout) {
+            pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipelineLayout)p->layout, NVMTL_FETCH_SET, 1, &fs, 0, NULL);
+            c->fetch_bound_set = (void *)fs; c->fetch_bound_layout = p->layout;
+        }
         nvmtl_fetch_barrier(c);
         c->fetch_draw = 1;
+    } else if (p->fetch_zero || p->fetch_decl) {
+        /* Either framebuffer fetch is off, all declared [[color(n)]] reads are provably dead
+         * (Core Animation fixed_frag_lpf_cpf), or the live reads target attachments not present
+         * in this pass: bind the single static dummy set with zero barrier and zero draw split. */
+        VkDescriptorSet zs = nvmtl_fetch_zero_set();
+        if (zs) {
+            if (c->fetch_bound_set != (void *)zs || c->fetch_bound_layout != p->layout) {
+                pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipelineLayout)p->layout, NVMTL_FETCH_SET, 1, &zs, 0, NULL);
+                c->fetch_bound_set = (void *)zs; c->fetch_bound_layout = p->layout;
+            }
+        } else { static int said; if (said++ < 4) nvlog("vk: no descriptor set for the [[color(n)]] reads of a pipeline with fetch off - they stay undefined"); }
     }
 }
 
@@ -6393,10 +6428,11 @@ static VkResult nvmtl_make_render_pass(const nvk_pipeline *p, uint32_t load, VkR
         { 0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
           VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0 },
         { 0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT | (p->view_mask ? VK_DEPENDENCY_VIEW_LOCAL_BIT : 0u) } };
+          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
+          VK_DEPENDENCY_BY_REGION_BIT | (p->view_mask ? VK_DEPENDENCY_VIEW_LOCAL_BIT : 0u) } };
     // vertex amplification: one subpass that runs every view of the mask; all views are correlated (they see one scene)
     VkRenderPassMultiviewCreateInfo mv = { VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO, NULL, 1, &p->view_mask, 0, NULL, 1, &p->view_mask };
-    VkRenderPassCreateInfo rpci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, p->view_mask ? (const void *)&mv : NULL, 0, n, atts, 1, &sp, fetch ? 3u : 2u, deps };
+    VkRenderPassCreateInfo rpci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, p->view_mask ? (const void *)&mv : NULL, 0, n, atts, 1, &sp, ncol ? 3u : 2u, deps };
     return pvkCreateRenderPass(g_dev, &rpci, NULL, out);
 }
 int nvmtl_vk_pipeline_create_blend(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vkfmt, uint32_t depthfmt, const nvk_blend_state *blend, nvk_pipeline *out)
@@ -6939,12 +6975,13 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
         free(fcopy); nvlog("vk: render pipeline REFUSED - a shader indexes the bindless heap (set 2) and this device has none"); return -1; }
     nvmtl_spirv_retarget_set(fcopy, fn / 4, 1);
     size_t fbytes = fn; uint32_t fetch_copy_mask = 0;
-    if (!nvmtl_fbfetch_on() && nvmtl_fetch_copy_on()) {   /* a colour-reading fragment shader: its reads become texel fetches of copies */
-        const uint32_t m = nvmtl_spirv_fetch_mask(fs, fn);
-        size_t nw2 = 0; uint32_t *rw = m ? nvmtl_spirv_fetch_to_texture(fcopy, fn / 4, &nw2) : NULL;
-        if (rw) { free(fcopy); fcopy = rw; fbytes = nw2 * 4; fetch_copy_mask = m;
-                  static int said; if (said++ < 8) nvlog("vk: fragment shader reads colour 0x%x through copies", m); }
-        else if (m) { static int said; if (said++ < 8) nvlog("vk: could not rewrite a colour-reading fragment shader - it keeps the dummy image"); }
+    const uint32_t fdecl = nvmtl_spirv_fetch_mask(fs, fn);
+    const uint32_t flive = (fdecl && nvmtl_fetch_liveness_on()) ? nvmtl_spirv_live_fetch_mask((const uint32_t *)fs, fn / 4, fdecl) : fdecl;
+    if (!nvmtl_fbfetch_on() && nvmtl_fetch_copy_on() && flive) {   /* a colour-reading fragment shader: its live reads become texel fetches of copies */
+        size_t nw2 = 0; uint32_t *rw = nvmtl_spirv_fetch_to_texture(fcopy, fn / 4, &nw2);
+        if (rw) { free(fcopy); fcopy = rw; fbytes = nw2 * 4; fetch_copy_mask = fdecl;
+                  static int said; if (said++ < 8) nvlog("vk: fragment shader reads colour 0x%x (live 0x%x) through copies", fdecl, flive); }
+        else { static int said; if (said++ < 8) nvlog("vk: could not rewrite a colour-reading fragment shader - it keeps the dummy image"); }
     }
     VkShaderModuleCreateInfo fsm = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, fbytes, fcopy };
     VkShaderModule vmod = VK_NULL_HANDLE, fmod = VK_NULL_HANDLE, tvm = VK_NULL_HANDLE, tcm = VK_NULL_HANDLE;
@@ -6967,8 +7004,9 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
     VkDescriptorSetLayout resourceLayout = uniform_layout ? g_glUniformLayout : g_setLayout;
     VkDescriptorSetLayout sl2[4] = { resourceLayout, resourceLayout, g_heapLayout, VK_NULL_HANDLE };
     uint32_t nsl = g_heapSet ? 3 : 2;
-    out->fetch_mask = nvmtl_fbfetch_on() ? nvmtl_spirv_fetch_mask(fs, fn) : 0;
-    out->fetch_zero = nvmtl_fbfetch_on() ? 0 : nvmtl_spirv_fetch_mask(fs, fn);
+    out->fetch_decl = fdecl;
+    out->fetch_mask = nvmtl_fbfetch_on() ? flive : 0u;
+    out->fetch_zero = nvmtl_fbfetch_on() ? ((fdecl && !flive) ? fdecl : 0u) : fdecl;
     out->fetch_copy = fetch_copy_mask;   /* decided before the module was made: the rewrite changes the module */
     if (out->fetch_copy) out->fetch_zero = 0;
     if (out->fetch_copy) {
@@ -6976,7 +7014,7 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
         if (fl) { nvlog("vk: fetch copy layout could not be made - pipeline refused"); return -1; }
         if (!g_heapSet) sl2[2] = g_emptyLayout;
         sl2[3] = g_fcopyLayout; nsl = 4;
-    } else if (out->fetch_mask || out->fetch_zero) {
+    } else if (out->fetch_decl) {
         pthread_mutex_lock(&g_desc_lock); const int fl = nvmtl_fetch_layouts_locked(); pthread_mutex_unlock(&g_desc_lock);
         if (fl) { nvlog("vk: framebuffer fetch layouts could not be made - pipeline refused"); return -1; }
         if (!g_heapSet) sl2[2] = g_emptyLayout;
@@ -8657,7 +8695,13 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
     if (hzs && hz_nodep && nvmtl_hz_mode() == 1) nvmtl_hz_begin_rendering(c, ps, p, ncol, cf);
     else pvkCmdBeginRenderPass(c->cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
     c->in_rp = 1;
-    for (uint32_t i = 0; i < NVMTL_NCOL; i++) c->fetchview[i] = (i < ncol && cf[i]) ? ps->colview[i] : NULL;
+    c->pass_col_mask = 0;
+    c->fetch_bound_set = NULL; c->fetch_bound_layout = NULL;
+    for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
+        const int present = (i < ncol && cf[i]);
+        c->fetchview[i] = present ? ps->colview[i] : NULL;
+        if (present) c->pass_col_mask |= 1u << i;
+    }
     if (p->pipe) nvmtl_vk_cmd_bind_pipeline(c, p);
     nvmtl_vk_cmd_set_viewport(c, 0.0f, 0.0f, (float)ps->w, (float)ps->h, 0.0f, 1.0f);
     nvmtl_vk_cmd_set_scissor(c, 0, 0, ps->w, ps->h);
@@ -8847,8 +8891,9 @@ static VkResult nvmtl_make_render_pass_shape(const nvk_pipeline *p, uint32_t loa
         { VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, NULL, 0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
           VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0, 0 },
         { VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, NULL, 0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT | (p->view_mask ? VK_DEPENDENCY_VIEW_LOCAL_BIT : 0u), 0 } };
-    VkRenderPassCreateInfo2 rci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2, NULL, 0, n, atts, 1, &sp, fetch ? 3u : 2u, deps2, p->view_mask ? 1u : 0u, p->view_mask ? &p->view_mask : NULL };
+          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
+          VK_DEPENDENCY_BY_REGION_BIT | (p->view_mask ? VK_DEPENDENCY_VIEW_LOCAL_BIT : 0u), 0 } };
+    VkRenderPassCreateInfo2 rci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2, NULL, 0, n, atts, 1, &sp, ncol ? 3u : 2u, deps2, p->view_mask ? 1u : 0u, p->view_mask ? &p->view_mask : NULL };
     return pvkCreateRenderPass2(g_dev, &rci, NULL, out);
 }
 typedef struct { uint64_t identity; uint32_t load, prm, dmode, smode, vmask; void *rp; } nvmtl_shape_rp;
@@ -9320,7 +9365,7 @@ void nvmtl_vk_cmd_end_render(nvk_cmdbuf *c) {
     if (c->hz_dyn) { pvkCmdEndRendering(c->cb); c->hz_dyn = 0; } else pvkCmdEndRenderPass(c->cb);
     nvmtl_order_barrier(c);
     nvmtl_dwit_mark(c, 0x8000u | (c->fx.total & 0x7FFFu));   // a render pass end: marked, not counted as a dispatch
-    c->in_rp = 0; nvmtl_hz_pass_exit(c);
+    c->in_rp = 0; c->pass_col_mask = 0; c->fetch_bound_set = NULL; c->fetch_bound_layout = NULL; nvmtl_hz_pass_exit(c);
     if (c->pt_open && c->pt_pool) { pvkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, (VkQueryPool)c->pt_pool, 2 * c->pt_n + 1); c->pt_n++; c->pt_open = 0; g_pt_left--; }
     (void)nvmtl_counter_flush(c); }
 
@@ -9349,6 +9394,7 @@ static void nvmtl_cmd_retire(nvk_cmdbuf *c)
     }
     free(c->sets); c->sets = NULL; c->nsets = c->capsets = 0; c->nobind = 0; c->skipped = 0;
     c->fetch_last_set = NULL;   // freed with the sets above
+    c->fetch_bound_set = NULL; c->fetch_bound_layout = NULL; c->pass_col_mask = 0;
     nvmtl_bt_release((nvmtl_bindtable *)c->table); c->table = NULL;
     nvmtl_address_page *page = c->address_pages;
     // A page is reused or destroyed only once the queue has completed the highest submit that referenced it

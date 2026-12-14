@@ -256,11 +256,16 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
   BOOL _visActive, _visPending;
   NSMutableArray *_visRecords;
   nvk_pass _pass; nvk_rtsig _passSig; BOOL _hasRef, _refused;
-  uint32_t _linShadowMask, _linShadowActive, _linStoreMask;
+  uint32_t _linShadowMask, _linShadowActive, _linStoreMask, _colPresentMask;
   BOOL _linShadowBegun, _linShadowDirty;
   nvk_image *_linOrigCol[NVMTL_NCOL];
   void *_linOrigView[NVMTL_NCOL];
   uint32_t _linOrigLevel[NVMTL_NCOL], _linOrigLayer[NVMTL_NCOL];
+  uint32_t _selfSampleColMask, _selfSampleSyncMask;
+  uint8_t _fSelfCol[128], _vSelfCol[128];
+  uint32_t _fSelfCount, _vSelfCount;
+  struct { uint8_t set, slot; NVMTLTexture * __unsafe_unretained tex; } _linPend[16];
+  uint32_t _nLinPend;
 } @end
 @interface NVMTLRenderCommandEncoder ()
 // this class's own implementation, which the deferred encoder replays a recorded two-argument call into
