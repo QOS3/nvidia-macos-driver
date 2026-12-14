@@ -1,18 +1,15 @@
 /*
- * NullMoth NVIDIA driver for macOS — nitro-perf v16 per-CB descriptor-set cache
+ * NullMoth NVIDIA driver for macOS — nitro-perf v18 per-CB 64-entry (16x4) descriptor-set cache
  * Copyright (c) 2026 NullMoth Systems.
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
- * Header-only fixed-size (16-entry per stage) descriptor-set reuse cache scoped to a
- * single command buffer's bindtable (identical lifetime to bindtable->last[which]).
+ * Header-only fixed-size 16-bucket x 4-way set-associative (64-entry per stage) descriptor-set
+ * reuse cache scoped to a single command buffer's bindtable (identical lifetime to bindtable->last[which]).
  *
- * When a Metal command buffer alternates across multiple textures/materials within a
- * frame (WindowServer compositing layers, UI atlases, multi-material 3D draws), the
- * 1-entry last[which] cache misses on every draw and calls vkAllocateDescriptorSets +
- * vkUpdateDescriptorSets. Because buffers reach Metal shaders via the dynamic-offset
- * address table UBO (NVMTL_ADDRESS_BINDING), two draws with the same active textures,
- * samplers, storage textures, texel-buffer mask, and address-table page can reuse the
- * exact same VkDescriptorSet with a fresh dynamic offset.
+ * Upgraded from v16's 16-way linear scan for Mission Control / heavy multi-window compositing:
+ * 4x capacity (64 entries vs 16) eliminates thrashing across 8+ live windows + shadows + blurs + Dock,
+ * while 4-way bucketed lookup cuts worst-case probes 4x (at most 4 hash comparisons per lookup) and
+ * nvmtl_dcache_reset() clears only 32 bytes per stage on bindtable recycle.
  *
  * Every hit verifies the exact key fields and all active slot descriptors byte-for-byte
  * (zero hash-collision false positives). Pipelines with >NVMTL_DCACHE_MAX_SLOTS active
@@ -25,7 +22,9 @@
 #include <stddef.h>
 #include <string.h>
 
-#define NVMTL_DCACHE_WAYS      16u
+#define NVMTL_DCACHE_BUCKETS   16u
+#define NVMTL_DCACHE_WAYS      4u
+#define NVMTL_DCACHE_CAP       (NVMTL_DCACHE_BUCKETS * NVMTL_DCACHE_WAYS)
 #define NVMTL_DCACHE_MAX_SLOTS 16u
 
 typedef struct {
@@ -58,9 +57,9 @@ typedef struct {
 } nvmtl_dcache_ent;
 
 typedef struct {
-    nvmtl_dcache_ent ent[NVMTL_DCACHE_WAYS];
-    uint8_t count;
-    uint8_t next_evict;
+    nvmtl_dcache_ent ent[NVMTL_DCACHE_BUCKETS][NVMTL_DCACHE_WAYS];
+    uint8_t count[NVMTL_DCACHE_BUCKETS];
+    uint8_t next_evict[NVMTL_DCACHE_BUCKETS];
 } nvmtl_dcache_stage;
 
 static inline uint64_t nvmtl_dcache_mix64(uint64_t h, uint64_t v)
@@ -68,6 +67,32 @@ static inline uint64_t nvmtl_dcache_mix64(uint64_t h, uint64_t v)
     h ^= v;
     h *= 0x100000001b3ull;
     return h;
+}
+
+static inline uint32_t nvmtl_dcache_bucket(uint64_t x)
+{
+    /* SplitMix64 finalizer: full 64-bit avalanche even for page/cache-line aligned Vulkan handles. */
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ull;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebull;
+    x ^= x >> 31;
+    return (uint32_t)(x & (NVMTL_DCACHE_BUCKETS - 1u));
+}
+
+static inline void nvmtl_dcache_reset(nvmtl_dcache_stage *st)
+{
+    if (!st) return;
+    memset(st->count, 0, sizeof st->count);
+    memset(st->next_evict, 0, sizeof st->next_evict);
+}
+
+static inline uint32_t nvmtl_dcache_total_count(const nvmtl_dcache_stage *st)
+{
+    if (!st) return 0;
+    uint32_t n = 0;
+    for (uint32_t b = 0; b < NVMTL_DCACHE_BUCKETS; b++) n += st->count[b];
+    return n;
 }
 
 static inline void nvmtl_dcache_key_begin(nvmtl_dcache_key *k, const uint64_t pm[4], const uint64_t tb[4],
@@ -139,9 +164,12 @@ static inline int nvmtl_dcache_key_eq(const nvmtl_dcache_key *a, const nvmtl_dca
 static inline const nvmtl_dcache_ent *nvmtl_dcache_lookup(const nvmtl_dcache_stage *st, const nvmtl_dcache_key *k)
 {
     if (!st || !k || !k->valid) return NULL;
-    for (uint8_t i = 0; i < st->count; i++) {
-        if (nvmtl_dcache_key_eq(&st->ent[i].key, k))
-            return &st->ent[i];
+    const uint32_t b = nvmtl_dcache_bucket(k->hash);
+    const uint8_t cnt = st->count[b];
+    const nvmtl_dcache_ent *row = st->ent[b];
+    for (uint8_t i = 0; i < cnt; i++) {
+        if (nvmtl_dcache_key_eq(&row[i].key, k))
+            return &row[i];
     }
     return NULL;
 }
@@ -149,23 +177,26 @@ static inline const nvmtl_dcache_ent *nvmtl_dcache_lookup(const nvmtl_dcache_sta
 static inline void nvmtl_dcache_insert(nvmtl_dcache_stage *st, const nvmtl_dcache_key *k, void *set, unsigned set_idx)
 {
     if (!st || !k || !k->valid || !set) return;
-    for (uint8_t i = 0; i < st->count; i++) {
-        if (nvmtl_dcache_key_eq(&st->ent[i].key, k)) {
-            st->ent[i].set = set;
-            st->ent[i].set_idx = set_idx;
+    const uint32_t b = nvmtl_dcache_bucket(k->hash);
+    const uint8_t cnt = st->count[b];
+    nvmtl_dcache_ent *row = st->ent[b];
+    for (uint8_t i = 0; i < cnt; i++) {
+        if (nvmtl_dcache_key_eq(&row[i].key, k)) {
+            row[i].set = set;
+            row[i].set_idx = set_idx;
             return;
         }
     }
     uint8_t dst;
-    if (st->count < NVMTL_DCACHE_WAYS) {
-        dst = st->count++;
+    if (cnt < NVMTL_DCACHE_WAYS) {
+        dst = st->count[b]++;
     } else {
-        dst = st->next_evict;
-        st->next_evict = (uint8_t)((st->next_evict + 1u) % NVMTL_DCACHE_WAYS);
+        dst = st->next_evict[b];
+        st->next_evict[b] = (uint8_t)((dst + 1u) & (NVMTL_DCACHE_WAYS - 1u));
     }
-    st->ent[dst].key = *k;
-    st->ent[dst].set = set;
-    st->ent[dst].set_idx = set_idx;
+    row[dst].key = *k;
+    row[dst].set = set;
+    row[dst].set_idx = set_idx;
 }
 
 #endif /* NVMTL_DSET_CACHE_H */

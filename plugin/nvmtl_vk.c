@@ -3532,8 +3532,8 @@ static void nvmtl_bt_release(nvmtl_bindtable *t)
         }
     }
     memset(&t->dirty, 0, offsetof(nvmtl_bindtable, dcache16) - offsetof(nvmtl_bindtable, dirty));
-    t->dcache16[0].count = 0; t->dcache16[0].next_evict = 0;
-    t->dcache16[1].count = 0; t->dcache16[1].next_evict = 0;
+    nvmtl_dcache_reset(&t->dcache16[0]);
+    nvmtl_dcache_reset(&t->dcache16[1]);
     pthread_mutex_lock(&g_bt_pool_lock);
     if (g_bt_pool_n < NVMTL_BT_POOL_CAP) {
         g_bt_pool[g_bt_pool_n++] = t;
@@ -4338,7 +4338,7 @@ int nvmtl_vk_bind_buffer_offset(nvk_cmdbuf *c, uint32_t set, uint32_t index, siz
     return 0;
 }
 
-#define NVMTL_TABLES_PER_PAGE 256
+#define NVMTL_TABLES_PER_PAGE 512
 #define NVMTL_TABLE_BYTES ((2 * NVMTL_NBUF + NVMTL_NTEX) * sizeof(uint64_t))
 typedef struct nvmtl_address_page {
     nvk_buffer buffer;
@@ -5782,6 +5782,7 @@ static int nvmtl_vk_depth_create_full_lifetime_body(uint32_t w, uint32_t h, uint
 void nvmtl_vk_cmd_set_depth(nvk_cmdbuf *c, int test, int write, int compare)
 {
     c->depth_write = write;
+    if (!nvmtl_dyn_want_depth(&c->dyn, test, write, (uint32_t)compare)) return;
     pvkCmdSetDepthTestEnable(c->cb, test ? VK_TRUE : VK_FALSE);
     pvkCmdSetDepthWriteEnable(c->cb, write ? VK_TRUE : VK_FALSE);
     pvkCmdSetDepthCompareOp(c->cb, (VkCompareOp)compare);
@@ -8318,23 +8319,31 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
     if (dres) { views[nviews++] = (VkImageView)ps->dresview; if (ps->dres) ps->dres->layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL; }
     const char *mvwhy = NULL; const uint32_t fblayers = nvmtl_mv_framebuffer_layers(p->view_mask, ps->layers, &mvwhy);
     if (!fblayers) { nvlog("begin_render: vertex amplification: %s (%u layer(s), views 0x%x) - pass REFUSED", mvwhy, ps->layers, p->view_mask); return -1; }
-    VkFramebufferCreateInfo fci = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, NULL, 0, rpShape ? (VkRenderPass)rpShape : p->rp,
-        nviews, views, ps->w, ps->h, fblayers };
-    VkFramebuffer fb = VK_NULL_HANDLE;
-    VKCK(pvkCreateFramebuffer(g_dev, &fci, NULL, &fb), "vkCreateFramebuffer");
+    void *fbRp = rpShape ? rpShape : p->rp;
+    void *fbViews[NVMTL_FB_CACHE_VIEWS] = { NULL };
+    if (nviews <= NVMTL_FB_CACHE_VIEWS) {
+        for (uint32_t k = 0; k < nviews; k++) fbViews[k] = (void *)views[k];
+    }
+    VkFramebuffer fb = (VkFramebuffer)nvmtl_fb_cache_find(&c->dyn, fbRp, nviews, fbViews, ps->w, ps->h, fblayers);
+    if (!fb) {
+        VkFramebufferCreateInfo fci = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, NULL, 0, (VkRenderPass)fbRp,
+            nviews, views, ps->w, ps->h, fblayers };
+        VKCK(pvkCreateFramebuffer(g_dev, &fci, NULL, &fb), "vkCreateFramebuffer");
+        if (c->nfb == c->capfb) {
+            unsigned cap = c->capfb ? c->capfb * 2 : 16;
+            void **grown = (void **)realloc(c->fbs, cap * sizeof *grown);
+            if (grown) { c->fbs = grown; c->capfb = cap; }
+        }
+        if (c->nfb < c->capfb) {
+            c->fbs[c->nfb++] = fb;
+            nvmtl_fb_cache_put(&c->dyn, fbRp, nviews, fbViews, ps->w, ps->h, fblayers, (void *)fb);
+        } else {
+            pvkDestroyFramebuffer(g_dev, fb, NULL); c->fb = NULL;
+            nvlog("vk: framebuffer retention allocation failed; pass refused");
+            return -1;
+        }
+    }
     c->fb = fb;
-    if (c->nfb == c->capfb) {
-        unsigned cap = c->capfb ? c->capfb * 2 : 16;
-        void **grown = (void **)realloc(c->fbs, cap * sizeof *grown);
-        if (grown) { c->fbs = grown; c->capfb = cap; }
-    }
-    if (c->nfb < c->capfb) c->fbs[c->nfb++] = fb;
-    else {
-
-        pvkDestroyFramebuffer(g_dev, fb, NULL); c->fb = NULL;
-        nvlog("vk: framebuffer retention allocation failed; pass refused");
-        return -1;
-    }
     VkClearValue cv[2 * NVMTL_NCOL + 1]; uint32_t ncv = 0; memset(cv, 0, sizeof cv);
     for (uint32_t i = 0; i < ncol; i++) if (cf[i]) { nvmtl_clear_colour(&cv[ncv].color, cf[i], ps->clear[i]); ncv++; }
     if (p->has_depth) { cv[ncv].depthStencil.depth = ps->clear_depth; cv[ncv].depthStencil.stencil = ps->clear_stencil; ncv++; }
@@ -8371,8 +8380,8 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
     c->in_rp = 1;
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) c->fetchview[i] = (i < ncol && cf[i]) ? ps->colview[i] : NULL;
     if (p->pipe) nvmtl_vk_cmd_bind_pipeline(c, p);
-    VkViewport vp = { 0, (float)ps->h, (float)ps->w, -(float)ps->h, 0, 1 }; VkRect2D sc = { { 0, 0 }, { ps->w, ps->h } };
-    pvkCmdSetViewport(c->cb, 0, 1, &vp); pvkCmdSetScissor(c->cb, 0, 1, &sc);
+    nvmtl_vk_cmd_set_viewport(c, 0.0f, 0.0f, (float)ps->w, (float)ps->h, 0.0f, 1.0f);
+    nvmtl_vk_cmd_set_scissor(c, 0, 0, ps->w, ps->h);
     return 0;
 }
 int nvmtl_vk_cmd_begin_render_ms(nvk_cmdbuf *c, nvk_image *img, nvk_pipeline *p, const float clear[4], uint32_t load, nvk_image *resolve)
@@ -8703,7 +8712,9 @@ void nvmtl_vk_cmd_set_viewport(nvk_cmdbuf *c, float x, float y, float w, float h
        every run. The !(>=) form also sends NaN to Metal's defaults, 0 and 1. */
     if (!(zn >= 0.0f)) zn = 0.0f; else if (zn > 1.0f) zn = 1.0f;
     if (!(zf >= 0.0f)) zf = isnan(zf) ? 1.0f : 0.0f; else if (zf > 1.0f) zf = 1.0f;
-    VkViewport vp = { x, y + h, w, -h, zn, zf }; pvkCmdSetViewport(c->cb, 0, 1, &vp);
+    const float vpk[6] = { x, y + h, w, -h, zn, zf };
+    if (!nvmtl_dyn_want_vp(&c->dyn, vpk)) return;
+    VkViewport vp = { vpk[0], vpk[1], vpk[2], vpk[3], vpk[4], vpk[5] }; pvkCmdSetViewport(c->cb, 0, 1, &vp);
 }
 static void nvmtl_vk_zero_dummies(void)
 {
@@ -8800,6 +8811,7 @@ int nvmtl_vk_cmd_clear_image(nvk_cmdbuf *c, nvk_image *img, const float clear[4]
         pvkCmdSetDepthWriteEnable((c)->cb, (c)->depth_write ? VK_TRUE : VK_FALSE); } \
     pvkCmdSetStencilReference((c)->cb, VK_STENCIL_FACE_FRONT_BIT, (c)->st_ref[0]); \
     pvkCmdSetStencilReference((c)->cb, VK_STENCIL_FACE_BACK_BIT, (c)->st_ref[1]); \
+    (c)->dyn.valid &= ~(NVMTL_DYN_DEPTH | NVMTL_DYN_STENCIL | NVMTL_DYN_STREF); \
 } while (0)
 /*
  * Metal orders [[color(n)]] reads per pixel between the primitives of one draw: a fragment reads what every earlier
@@ -8846,13 +8858,17 @@ void nvmtl_vk_cmd_draw(nvk_cmdbuf *c, uint32_t first, uint32_t count, uint32_t i
     NVMTL_SEMU_DRAW(c, pvkCmdDraw(c->cb, count, n, first, baseInstance));
 }
 void nvmtl_vk_cmd_set_scissor(nvk_cmdbuf *c, int32_t x, int32_t y, uint32_t w, uint32_t h)
-{ VkRect2D r = { { x, y }, { w, h } }; pvkCmdSetScissor(c->cb, 0, 1, &r); }
+{
+    if (!nvmtl_dyn_want_sc(&c->dyn, x, y, w, h)) return;
+    VkRect2D r = { { x, y }, { w, h } }; pvkCmdSetScissor(c->cb, 0, 1, &r);
+}
 void nvmtl_vk_cmd_bind_pipeline(nvk_cmdbuf *c, nvk_pipeline *p) {
     p = nvmtl_uniform_cbuf_pick(c, p);
     if (p->pipe && c->graphics_pipeline == p->pipe) return;
     pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipeline)p->pipe);
     c->graphics_pipeline = p->pipe;
-    if (p->db_dyn) {
+    nvmtl_dyn_on_bind_pipeline(&c->dyn, p->has_depth, (int)p->has_stencil, (int)p->db_dyn);
+    if (p->db_dyn && nvmtl_dyn_want_db(&c->dyn, c->db_on, c->db_lo, c->db_hi)) {
         pvkCmdSetDepthBoundsTestEnable(c->cb, c->db_on ? VK_TRUE : VK_FALSE);
         pvkCmdSetDepthBounds(c->cb, c->db_on ? c->db_lo : 0.0f, c->db_on ? c->db_hi : 1.0f);
     }
@@ -8865,8 +8881,11 @@ int nvmtl_vk_cmd_set_topology(nvk_cmdbuf *c, unsigned mtlType) {
     if (mtlType < 3 && !g_topo_any) { static int said2; if (said2++ < 4) nvlog("G14 draw: point/line primitives need "
         "dynamicPrimitiveTopologyUnrestricted, which this device does not report — NOT drawn (was: rasterised as triangles)"); return -1; }
     c->topo = mtlType;
-    pvkCmdSetPrimitiveTopology(c->cb, map[mtlType]);
-    pvkCmdSetPrimitiveRestartEnable(c->cb, (mtlType == 2 || mtlType == 4) && !c->restart_off ? VK_TRUE : VK_FALSE);
+    const uint8_t restart = ((mtlType == 2 || mtlType == 4) && !c->restart_off) ? 1u : 0u;
+    if (nvmtl_dyn_want_topo(&c->dyn, (uint8_t)mtlType, restart)) {
+        pvkCmdSetPrimitiveTopology(c->cb, map[mtlType]);
+        pvkCmdSetPrimitiveRestartEnable(c->cb, restart ? VK_TRUE : VK_FALSE);
+    }
     if (mtlType != 3) { static int told[5]; if (!told[mtlType]++) nvlog("G14 first draw of MTLPrimitiveType %u in this process", mtlType); }
     return 0;
 }
@@ -8894,6 +8913,7 @@ int nvmtl_vk_cmd_vertex_inputs(nvk_cmdbuf *c, const nvk_pipeline *p, const uint3
 }
 void nvmtl_vk_cmd_set_cull(nvk_cmdbuf *c, int mode)
 {
+    if (!nvmtl_dyn_want_cull(&c->dyn, mode)) return;
     int m = mode & 3;
     pvkCmdSetCullMode(c->cb, m == 1 ? VK_CULL_MODE_FRONT_BIT : m == 2 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
     pvkCmdSetFrontFace(c->cb, (mode & 4) ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
@@ -8912,7 +8932,8 @@ void nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, ui
                                uint32_t instances, int32_t baseVertex, uint32_t baseInstance)
 {
     if (!nvmtl_index_range_ok(idx, offset)) return;
-    pvkCmdBindIndexBuffer(c->cb, (VkBuffer)idx->buf, offset, is32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+    if (nvmtl_dyn_want_idx(&c->dyn, idx->buf, offset, is32))
+        pvkCmdBindIndexBuffer(c->cb, (VkBuffer)idx->buf, offset, is32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
     if (c->nobind) return;
     const uint32_t n = instances ? instances : 1;
     if (nvmtl_fetch_split(c, count, n)) {
@@ -8925,22 +8946,29 @@ void nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, ui
     NVMTL_SEMU_DRAW(c, pvkCmdDrawIndexed(c->cb, count, n, 0, baseVertex, baseInstance));
 }
 
-void nvmtl_vk_cmd_set_blend_color(nvk_cmdbuf *c, const float rgba[4]) { pvkCmdSetBlendConstants(c->cb, rgba); }
+void nvmtl_vk_cmd_set_blend_color(nvk_cmdbuf *c, const float rgba[4])
+{
+    if (!nvmtl_dyn_want_blend(&c->dyn, rgba)) return;
+    pvkCmdSetBlendConstants(c->cb, rgba);
+}
 void nvmtl_vk_cmd_set_stencil_ref(nvk_cmdbuf *c, uint32_t front, uint32_t back)
 {
     c->st_ref[0] = front; c->st_ref[1] = back;
+    if (!nvmtl_dyn_want_stref(&c->dyn, front, back)) return;
     pvkCmdSetStencilReference(c->cb, VK_STENCIL_FACE_FRONT_BIT, front);
     pvkCmdSetStencilReference(c->cb, VK_STENCIL_FACE_BACK_BIT, back);
 }
 void nvmtl_vk_cmd_set_stencil(nvk_cmdbuf *c, int enable, const uint32_t *f, const uint32_t *b)
 {
     const uint32_t *o[2] = { f, b }; const VkStencilFaceFlags face[2] = { VK_STENCIL_FACE_FRONT_BIT, VK_STENCIL_FACE_BACK_BIT };
+    c->st_wmask[0] = enable ? f[5] : 0;
+    c->st_wmask[1] = enable ? b[5] : 0;
+    if (!nvmtl_dyn_want_stencil(&c->dyn, enable, f, b)) return;
     pvkCmdSetStencilTestEnable(c->cb, enable ? VK_TRUE : VK_FALSE);
     for (int i = 0; i < 2; i++) {
         pvkCmdSetStencilOp(c->cb, face[i], (VkStencilOp)o[i][1], (VkStencilOp)o[i][3], (VkStencilOp)o[i][2], (VkCompareOp)o[i][0]);
         pvkCmdSetStencilCompareMask(c->cb, face[i], o[i][4]);
         pvkCmdSetStencilWriteMask(c->cb, face[i], o[i][5]);
-        c->st_wmask[i] = enable ? o[i][5] : 0;
     }
 }
 // Returns -1 when the device has no depthBounds feature and the test was asked for; the caller says so once.
@@ -8952,12 +8980,14 @@ int nvmtl_vk_cmd_set_depth_bounds(nvk_cmdbuf *c, int on, float lo, float hi)
     lo = !(lo > 0.0f) ? 0.0f : lo > 1.0f ? 1.0f : lo;
     hi = !(hi < 1.0f) ? 1.0f : hi < 0.0f ? 0.0f : hi;
     c->db_on = on ? 1 : 0; c->db_lo = lo; c->db_hi = hi;
+    if (!nvmtl_dyn_want_db(&c->dyn, c->db_on, lo, hi)) return 0;
     pvkCmdSetDepthBoundsTestEnable(c->cb, on ? VK_TRUE : VK_FALSE);
     pvkCmdSetDepthBounds(c->cb, on ? lo : 0.0f, on ? hi : 1.0f);
     return 0;
 }
 void nvmtl_vk_cmd_set_depth_bias(nvk_cmdbuf *c, float constant, float slope, float clamp)
 {
+    if (!nvmtl_dyn_want_bias(&c->dyn, constant, slope, clamp)) return;
     pvkCmdSetDepthBiasEnable(c->cb, constant != 0.0f || slope != 0.0f);
     pvkCmdSetDepthBias(c->cb, constant, clamp, slope);
 }
@@ -8965,6 +8995,7 @@ void nvmtl_vk_cmd_set_line_width(nvk_cmdbuf *c, float w)
 {
     if (!g_wide) return;
     float px = !(w >= 1.0f) ? 1.0f : w > 64.0f ? 64.0f : (float)(int)(w + 0.5f);
+    if (!nvmtl_dyn_want_linew(&c->dyn, px)) return;
     pvkCmdSetLineWidth(c->cb, px);
 }
 
@@ -10428,6 +10459,7 @@ int nvmtl_vk_cmd_draw_patches(nvk_cmdbuf *c, const nvk_pipeline *p, uint64_t fac
     pvkCmdPushConstants(c->cb, (VkPipelineLayout)p->layout, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0, sizeof pc, &pc);
     pvkCmdSetPrimitiveTopology(c->cb, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST);
     pvkCmdSetPrimitiveRestartEnable(c->cb, VK_FALSE);
+    c->dyn.valid &= ~NVMTL_DYN_TOPO;
     if (ind) pvkCmdDrawIndirect(c->cb, (VkBuffer)ind->buf, indoff, 1, 0);
     else pvkCmdDraw(c->cb, count, instances ? instances : 1, start, baseInstance);
     { static int told; if (!told++) nvlog("tess: first patch draw in this process (%s)", ind ? "indirect" : "direct"); }
@@ -10436,7 +10468,8 @@ int nvmtl_vk_cmd_draw_patches(nvk_cmdbuf *c, const nvk_pipeline *p, uint64_t fac
 void nvmtl_vk_cmd_draw_indexed_indirect(nvk_cmdbuf *c, nvk_buffer *idx, size_t idxOff, int is32, nvk_buffer *b, size_t off)
 {
     if (!nvmtl_index_range_ok(idx, idxOff)) return;
-    pvkCmdBindIndexBuffer(c->cb, (VkBuffer)idx->buf, idxOff, is32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+    if (nvmtl_dyn_want_idx(&c->dyn, idx->buf, idxOff, is32))
+        pvkCmdBindIndexBuffer(c->cb, (VkBuffer)idx->buf, idxOff, is32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
     if (c->nobind) return;
     NVMTL_SEMU_DRAW(c, pvkCmdDrawIndexedIndirect(c->cb, (VkBuffer)b->buf, off, 1, 0));
 }
@@ -10969,12 +11002,14 @@ int nvmtl_vk_have_polygon_mode(void) { return g_dyn3; }
 int nvmtl_vk_have_provoking_last(void) { return g_provoking; }
 void nvmtl_vk_cmd_set_provoking_last(nvk_cmdbuf *c, int last)
 {
-    if (g_provoking)
-        pvkCmdSetProvokingVertexModeEXT(c->cb, last ? VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT : VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT);
+    if (!g_provoking) return;
+    if (!nvmtl_dyn_want_prov(&c->dyn, last)) return;
+    pvkCmdSetProvokingVertexModeEXT(c->cb, last ? VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT : VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT);
 }
 int nvmtl_vk_cmd_set_polygon_mode(nvk_cmdbuf *c, int line)
 {
     if (!g_dyn3 || !pvkCmdSetPolygonModeEXT) return -1;
+    if (!nvmtl_dyn_want_poly(&c->dyn, line)) return 0;
     pvkCmdSetPolygonModeEXT(c->cb, line ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);
     return 0;
 }
@@ -11371,6 +11406,7 @@ int nvmtl_vk_cmd_copy_occlusion(nvk_cmdbuf *c, uint32_t first, uint32_t count, n
 int nvmtl_vk_cmd_set_depth_clip(nvk_cmdbuf *c, int clip)
 {
     if (!g_clip || !pvkCmdSetDepthClipEnableEXT) return -1;
+    if (!nvmtl_dyn_want_dclip(&c->dyn, clip)) return 0;
     pvkCmdSetDepthClipEnableEXT(c->cb, clip ? VK_TRUE : VK_FALSE);
     return 0;
 }
@@ -11972,7 +12008,7 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
     storage = lfe.eff_storage;
     render = lfe.eff_render;
     memset(out, 0, sizeof *out); out->w = w; out->h = h; out->mips = 1; out->fmt = vkfmt; out->bpp = bpp;
-    out->storage = storage ? 1 : 0; out->mtl_type = 2; out->layers = 1;
+    out->storage = storage ? 1 : 0; out->mtl_type = 2; out->layers = 1; out->linear = 1;
     VkSubresourceLayout pl = { 0, 0, (VkDeviceSize)row_pitch, 0, 0 };
     VkImageDrmFormatModifierExplicitCreateInfoEXT eci = { VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, NULL,
         0 , 1, &pl };

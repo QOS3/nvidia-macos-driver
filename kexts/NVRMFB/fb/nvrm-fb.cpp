@@ -66,6 +66,7 @@ public:
     ~NVRMDisplayGate() { if (lock) IORecursiveLockUnlock(lock); }
     bool valid() const { return lock != nullptr; }
     void release() { if (lock) { IORecursiveLockUnlock(lock); lock = nullptr; } }
+    bool acquire() { if (!lock) { lock = startLock(); if (lock) IORecursiveLockLock(lock); } return lock != nullptr; }
 };
 class NVRMHeadFlipGuard {
     IORecursiveLock *lock;
@@ -805,6 +806,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     // framebuffer through callPlatformFunction("NVRMGpuPower"). The head is lit again only once the GPU is back.
     bool fPowerOn = true;                 // this framebuffer's own power state (display sleep / system sleep)
     bool fSysSlept = false;               // NVRM put the GPU in standby since this framebuffer last powered on
+    volatile SInt32 fGpuSlept = 0;        // 1 only while GPU is actually in standby/lost (cleared on NVRMGpuPower(1))
     uint8_t fWakeRetries = 0;
     volatile SInt32 fGpuLost = 0;         // NVRM reported GPU lost on wake (NVRMGpuPower(2))
 
@@ -906,6 +908,8 @@ public:
                                   void *param1, void *param2, void *param3, void *param4) APPLE_KEXT_OVERRIDE;
     bool     vramGrant(struct NVRMVramRequest *r);
     bool     vramRelease(struct NVRMVramRequest *r);
+    bool     vramPoolDrainOffGate(const struct NvKmsKapiFunctionsTable *kms, struct NvKmsKapiDevice *dev,
+                                  NvU64 targetBytes, bool flushAsync);
     uint32_t fVramGrantLogged = 0;
     uint32_t fVramGrants = 0;
     IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override;
@@ -4875,6 +4879,21 @@ static bool vramPoolHasPending(void)
     return pending;
 }
 
+static bool vramFreeHasQueued(struct NvKmsKapiDevice *dev)
+{
+    if (!gVramFreeLock) return false;
+    IOLockLock(gVramFreeLock);
+    bool pending = (gVramFreeInFlight && (!dev || gVramFreeInFlightDev == dev)) || gVramDirectInFlight > 0;
+    if (!pending) {
+        for (unsigned k = 0; k < gVramFreeCount; k++) {
+            const unsigned idx = (gVramFreeHead + k) % NVRM_VRAM_FREE_Q_CAP;
+            if (!dev || gVramFreeQ[idx].dev == dev) { pending = true; break; }
+        }
+    }
+    IOLockUnlock(gVramFreeLock);
+    return pending;
+}
+
 static void vramFreeFlushSync(struct NvKmsKapiDevice *dev)
 {
     if (!gVramFreeLock) return;
@@ -4894,6 +4913,7 @@ static void vramFreeFlushSync(struct NvKmsKapiDevice *dev)
                 const unsigned last = (gVramFreeHead + gVramFreeCount - 1u) % NVRM_VRAM_FREE_Q_CAP;
                 gVramFreeQ[last] = {};
                 gVramFreeCount--;
+                gVramDirectInFlight++;
                 found = true;
                 break;
             }
@@ -4911,6 +4931,11 @@ static void vramFreeFlushSync(struct NvKmsKapiDevice *dev)
         }
         IOLockUnlock(gVramFreeLock);
         vramFreeDoItem(it);
+        IOLockLock(gVramFreeLock);
+        if (gVramDirectInFlight > 0) gVramDirectInFlight--;
+        if (gVramFreeWaiters > 0 && gVramDirectInFlight == 0)
+            IOLockWakeup(gVramFreeLock, (event_t)&gVramFreeQ, false);
+        IOLockUnlock(gVramFreeLock);
     }
 }
 
@@ -5160,18 +5185,92 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_color_range); sysctl_register_oid(&sysctl__debug_nvrmfb_color_vibrance);
 }
 
+bool NVRMNVDAFramebuffer::vramPoolDrainOffGate(const struct NvKmsKapiFunctionsTable *kms,
+                                              struct NvKmsKapiDevice *dev,
+                                              NvU64 targetBytes,
+                                              bool flushAsync)
+{
+    vramFreeInit();
+    enum { kDrainBatch = 16 };
+    NvU64 freedTotal = 0;
+    bool didAny = false;
+    for (;;) {
+        NVRMVramPoolEntry batch[kDrainBatch];
+        unsigned n = 0;
+        bool tracked = false;
+        {
+            NVRMDisplayGate dg;
+            if (!dg.valid() || OSAddAtomic(0, &fStopping) || __atomic_load_n(&fGpuSlept, __ATOMIC_ACQUIRE) || fDev != dev)
+                return didAny;
+            NvU64 got = 0;
+            const NvU64 rem = targetBytes ? (targetBytes > freedTotal ? targetBytes - freedTotal : 0) : 0;
+            if (!targetBytes || rem > 0) {
+                for (int i = 0; i < gVramPoolN && n < kDrainBatch; ) {
+                    if (dev && gVramPool[i].dev != dev) { i++; continue; }
+                    batch[n] = vramPoolPopAt(i);
+                    got += batch[n].size;
+                    n++;
+                    if (rem && got >= rem) break;
+                }
+            }
+            if (n == 0) break;
+            if (gVramFreeLock) {
+                IOLockLock(gVramFreeLock);
+                gVramDirectInFlight++;
+                IOLockUnlock(gVramFreeLock);
+                tracked = true;
+            } else {
+                for (unsigned k = 0; k < n; k++) {
+                    const NVRMVramFreeItem it = { kms, batch[k].dev, batch[k].mem, batch[k].kva, batch[k].size, true };
+                    vramFreeDoItem(it);
+                    freedTotal += batch[k].size;
+                }
+                didAny = true;
+                if (targetBytes && freedTotal >= targetBytes) break;
+                continue;
+            }
+        }
+        didAny = true;
+        for (unsigned k = 0; k < n; k++) {
+            const NVRMVramFreeItem it = { kms, batch[k].dev, batch[k].mem, batch[k].kva, batch[k].size, true };
+            vramFreeDoItem(it);
+            freedTotal += batch[k].size;
+        }
+        if (tracked) {
+            IOLockLock(gVramFreeLock);
+            if (gVramDirectInFlight > 0) gVramDirectInFlight--;
+            if (gVramFreeWaiters > 0 && gVramDirectInFlight == 0)
+                IOLockWakeup(gVramFreeLock, (event_t)&gVramFreeQ, false);
+            IOLockUnlock(gVramFreeLock);
+        }
+        if (targetBytes && freedTotal >= targetBytes) break;
+    }
+    if (flushAsync) {
+        if (vramFreeHasQueued(dev)) didAny = true;
+        vramFreeFlushSync(dev);
+    }
+    return didAny;
+}
+
 bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
 {
     VramFreeWakeGuard wakeGuard;
     NVRMDisplayGate gate; if (!gate.valid()) return false;
     nvrmfbInstallSysctl();
     r->phys = 0; r->kva = nullptr; r->handle = nullptr; r->actualSize = 0; r->mappedTotal = 0;
-    if (OSAddAtomic(0, &fStopping) || fSysSlept || !fKms || !fDev) { FBLOG("nvAllocVram: no NVKMS device yet"); return false; }
+    if (OSAddAtomic(0, &fStopping) || __atomic_load_n(&fGpuSlept, __ATOMIC_ACQUIRE) || !fKms || !fDev) { FBLOG("nvAllocVram: no NVKMS device yet"); return false; }
     NvU64 want = (r->size + 0xFFFFull) & ~0xFFFFull;
     if (!want) return false;
     if (fBarLen && fBarLen <= (512ull << 20)) want = nvrmVramSizeClass(want);   // few hole sizes in a small window (see nvrm-vram-class.h)
 
-    if (!gVramPoolOn && vramPoolHasPending()) vramPoolDrain(fKms, fDev);
+    if (!gVramPoolOn && vramPoolHasPending()) {
+        const struct NvKmsKapiFunctionsTable *const dKms = fKms;
+        struct NvKmsKapiDevice *const dDev = fDev;
+        gate.release();
+        wakeGuard.fire();
+        vramPoolDrainOffGate(dKms, dDev, 0, true);
+        if (!gate.acquire() || OSAddAtomic(0, &fStopping) || __atomic_load_n(&fGpuSlept, __ATOMIC_ACQUIRE) || fDev != dDev) return false;
+    }
     if (gVramPoolOn && fBarLen > (512ull << 20) && want <= NVRM_VRAM_POOL_MAX_ENTRY) {
         if (!gVramPoolCooldownAbs) nanoseconds_to_absolutetime(NVRM_VRAM_POOL_COOLDOWN_NS, &gVramPoolCooldownAbs);
         const uint64_t nowAbs = mach_absolute_time();
@@ -5229,8 +5328,24 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
     SInt64 before = OSAddAtomic64((SInt64)want, &gVramMappedBytes) + gVramParkedBytes;
     if (before + (SInt64)want > budget && vramPoolHasPending()) {
         OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
-        vramPoolDrain(fKms, fDev);
+        const NvU64 over = (NvU64)((before + (SInt64)want) - budget);
+        const NvU64 partialTarget = nvrmVramPoolDrainTarget(over, want);
+        const struct NvKmsKapiFunctionsTable *const dKms = fKms;
+        struct NvKmsKapiDevice *const dDev = fDev;
+        gate.release();
+        wakeGuard.fire();
+        vramPoolDrainOffGate(dKms, dDev, partialTarget, false);
+        if (!gate.acquire() || OSAddAtomic(0, &fStopping) || __atomic_load_n(&fGpuSlept, __ATOMIC_ACQUIRE) || fDev != dDev)
+            return false;
         before = OSAddAtomic64((SInt64)want, &gVramMappedBytes) + gVramParkedBytes;
+        if (before + (SInt64)want > budget && vramPoolHasPending()) {
+            OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
+            gate.release();
+            vramPoolDrainOffGate(dKms, dDev, 0, true);
+            if (!gate.acquire() || OSAddAtomic(0, &fStopping) || __atomic_load_n(&fGpuSlept, __ATOMIC_ACQUIRE) || fDev != dDev)
+                return false;
+            before = OSAddAtomic64((SInt64)want, &gVramMappedBytes) + gVramParkedBytes;
+        }
     }
     if (before + (SInt64)want > budget) {
         OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
@@ -5254,7 +5369,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
     }
 
     struct NvKmsKapiMemory *mem = nullptr; void *kva = nullptr; NvU64 phys = 0;
-    bool poolRetried = false;
+    int poolRetries = 0;
     const struct NvKmsKapiFunctionsTable *const kms = fKms;
     struct NvKmsKapiDevice *const dev = fDev;
     const nvrm_phys_for_va_t physForVa = fPhysForVa;
@@ -5272,7 +5387,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
     }
 
     for (int attempt = 0; attempt < 8 && !mem; attempt++) {
-        if (OSAddAtomic(0, &fStopping) || fSysSlept) break;
+        if (OSAddAtomic(0, &fStopping) || __atomic_load_n(&fGpuSlept, __ATOMIC_ACQUIRE)) break;
         struct NvKmsKapiAllocateMemoryParams mp; nvu_zero(&mp, sizeof mp);
         NvU8 compressible = 0;
         mp.layout = NvKmsSurfaceMemoryLayoutPitch;
@@ -5284,24 +5399,26 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
         // Both failures print what the budget counted at that moment: the real BAR1 limit of a 256 MB window is
         // somewhere under the budget, and only these lines can show where.
         if (!m) {
-            if (!poolRetried) {
+            if (poolRetries < 2) {
                 bool drained = false;
                 if (offGate) {
                     allocGuard.leave();
-                    NVRMDisplayGate dg;
-                    if (dg.valid() && !OSAddAtomic(0, &fStopping) && !fSysSlept && fDev == dev && vramPoolHasPending()) {
-                        vramPoolDrain(kms, dev);
-                        drained = true;
+                    if (poolRetries == 0) {
+                        drained = vramPoolDrainOffGate(kms, dev, nvrmVramPoolDrainTarget(want, want), false);
+                        poolRetries = 1;
                     }
-                    if (!OSAddAtomic(0, &fStopping) && !fSysSlept && fDev == dev) allocGuard.enter();
+                    if (!drained && poolRetries == 1) {
+                        drained = vramPoolDrainOffGate(kms, dev, 0, true);
+                        poolRetries = 2;
+                    }
+                    if (!OSAddAtomic(0, &fStopping) && !__atomic_load_n(&fGpuSlept, __ATOMIC_ACQUIRE) && fDev == dev)
+                        allocGuard.enter();
                 } else if (vramPoolHasPending()) {
                     vramPoolDrain(kms, dev);
+                    poolRetries = 2;
                     drained = true;
                 }
-                if (drained && (!offGate || allocGuard.active)) {
-                    poolRetried = true;
-                    continue;
-                }
+                if (drained && (!offGate || allocGuard.active)) continue;
             }
             FBLOG("nvAllocVram(%llu): allocateMemory failed (mapped %lld + parked %lld of %lld budget, BAR1 %llu)",
                   (unsigned long long)want, (long long)gVramMappedBytes, (long long)gVramParkedBytes, (long long)budget,
@@ -5311,24 +5428,26 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
         void *k = nullptr;
         if (!kms->mapMemory(dev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &k) || !k) {
             kms->freeMemory(dev, m);
-            if (!poolRetried) {
+            if (poolRetries < 2) {
                 bool drained = false;
                 if (offGate) {
                     allocGuard.leave();
-                    NVRMDisplayGate dg;
-                    if (dg.valid() && !OSAddAtomic(0, &fStopping) && !fSysSlept && fDev == dev && vramPoolHasPending()) {
-                        vramPoolDrain(kms, dev);
-                        drained = true;
+                    if (poolRetries == 0) {
+                        drained = vramPoolDrainOffGate(kms, dev, nvrmVramPoolDrainTarget(want, want), false);
+                        poolRetries = 1;
                     }
-                    if (!OSAddAtomic(0, &fStopping) && !fSysSlept && fDev == dev) allocGuard.enter();
+                    if (!drained && poolRetries == 1) {
+                        drained = vramPoolDrainOffGate(kms, dev, 0, true);
+                        poolRetries = 2;
+                    }
+                    if (!OSAddAtomic(0, &fStopping) && !__atomic_load_n(&fGpuSlept, __ATOMIC_ACQUIRE) && fDev == dev)
+                        allocGuard.enter();
                 } else if (vramPoolHasPending()) {
                     vramPoolDrain(kms, dev);
+                    poolRetries = 2;
                     drained = true;
                 }
-                if (drained && (!offGate || allocGuard.active)) {
-                    poolRetried = true;
-                    continue;
-                }
+                if (drained && (!offGate || allocGuard.active)) continue;
             }
             FBLOG("nvAllocVram(%llu): mapMemory(KERNEL) failed (mapped %lld + parked %lld of %lld budget, BAR1 %llu)",
                   (unsigned long long)want, (long long)gVramMappedBytes, (long long)gVramParkedBytes, (long long)budget,
@@ -5353,8 +5472,8 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
             if (offGate) allocGuard.leave();
             {
                 NVRMDisplayGate pg;
-                if (!pg.valid() || OSAddAtomic(0, &fStopping) || fSysSlept || fDev != dev) {
-                    if (pg.valid() && !OSAddAtomic(0, &fStopping) && !fSysSlept && fDev == dev) {
+                if (!pg.valid() || OSAddAtomic(0, &fStopping) || __atomic_load_n(&fGpuSlept, __ATOMIC_ACQUIRE) || fDev != dev) {
+                    if (pg.valid() && !OSAddAtomic(0, &fStopping) && !__atomic_load_n(&fGpuSlept, __ATOMIC_ACQUIRE) && fDev == dev) {
                         kms->unmapMemory(dev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, k); kms->freeMemory(dev, m);
                     }
                     break;
@@ -5409,7 +5528,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                 }
             }
             if (offGate) {
-                if (OSAddAtomic(0, &fStopping) || fSysSlept || fDev != dev) break;
+                if (OSAddAtomic(0, &fStopping) || __atomic_load_n(&fGpuSlept, __ATOMIC_ACQUIRE) || fDev != dev) break;
                 allocGuard.enter();
                 if (!allocGuard.active) break;
             }
@@ -5444,12 +5563,12 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
     q[0] = 0;
     allocGuard.leave();
     NVRMDisplayGate gate2;
-    if (!gate2.valid() || OSAddAtomic(0, &fStopping) || fSysSlept || fDev != dev || back != 0x5A5AA5A5C0FFEE01ull) {
+    if (!gate2.valid() || OSAddAtomic(0, &fStopping) || __atomic_load_n(&fGpuSlept, __ATOMIC_ACQUIRE) || fDev != dev || back != 0x5A5AA5A5C0FFEE01ull) {
         if (back != 0x5A5AA5A5C0FFEE01ull)
             FBLOG("nvAllocVram(%llu): kva %s phys <phys> WROTE 0x5A5AA5A5C0FFEE01 AND READ 0x%llx — "
                   "the aperture is not live; refusing to hand this out",
                   (unsigned long long)want, kva ? "set" : "null", (unsigned long long)back);
-        if (gate2.valid() && !OSAddAtomic(0, &fStopping) && !fSysSlept && fDev == dev) {
+        if (gate2.valid() && !OSAddAtomic(0, &fStopping) && !__atomic_load_n(&fGpuSlept, __ATOMIC_ACQUIRE) && fDev == dev) {
             kms->unmapMemory(dev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
             kms->freeMemory(dev, mem);
         }
@@ -5488,7 +5607,7 @@ bool NVRMNVDAFramebuffer::vramRelease(struct NVRMVramRequest *r)
     struct NvKmsKapiDevice *const dev = fDev;
     bool needWake = false;
 
-    if (!gVramPoolOn && vramPoolHasPending()) vramPoolDrain(kms, dev);
+    const bool drainDisabled = !gVramPoolOn && vramPoolHasPending();
     if (gVramPoolOn && fBarLen > (512ull << 20) && kva && actualSize > 0 && actualSize <= NVRM_VRAM_POOL_MAX_ENTRY && fPhysForVa) {
         const NvU64 p = fPhysForVa(kva);
         const bool onScanout = p && fPhys  && fSize     && p < (fPhys + fSize)         && (p + actualSize) > fPhys;
@@ -5534,6 +5653,7 @@ bool NVRMNVDAFramebuffer::vramRelease(struct NVRMVramRequest *r)
             IOLockUnlock(gVramFreeLock);
         }
     }
+    if (drainDisabled) vramPoolDrainOffGate(kms, dev, 0, true);
     return true;
 }
 
@@ -5547,6 +5667,7 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
         if (st == 0) {
             if (fModeSet && fSurf) fHeadSlept = true;   // nvKmsSuspend shuts every head down
             fSysSlept = true;                            // the next power-on is a system wake (familyDidWake)
+            __atomic_store_n(&fGpuSlept, 1, __ATOMIC_RELEASE);
             fWakeRetries = 0;
             __atomic_store_n(&fGpuLost, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&gGpuResumeGraceUntil, 0, __ATOMIC_RELEASE);
@@ -5558,12 +5679,14 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
             FBLOG("GPU going to standby: head %u off with it", fHead);
         } else if (st == 1) {
             __atomic_store_n(&fGpuLost, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&fGpuSlept, 0, __ATOMIC_RELEASE);
             uint64_t grace = 0;
             clock_interval_to_deadline(2500, kMillisecondScale, &grace);
             __atomic_store_n(&gGpuResumeGraceUntil, grace, __ATOMIC_RELEASE);
             if (fGpuWake) scheduleCall(fGpuWake, 0);
         } else {
             __atomic_store_n(&fGpuLost, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&fGpuSlept, 1, __ATOMIC_RELEASE);
             FBLOG("GPU lost on wake: head %u stays dark (restart needed)", fHead);
             if (fGpuWake) scheduleCall(fGpuWake, 0);   // Guardrail B: still release WindowServer from pagingState wait
         }

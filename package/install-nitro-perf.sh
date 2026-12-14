@@ -74,6 +74,11 @@ stage_bin "$HERE/userland/libvulkan_nouveau.dylib" "$GB/nvmtl/libvulkan_nouveau.
 mkdir -p "$ST/bin" /usr/local/bin
 stage_bin "$HERE/bin/nvmtl-smi" "$ST/bin/nvmtl-smi"
 ln -sf "$ST/bin/nvmtl-smi" /usr/local/bin/nvmtl-smi
+if [ -f "$HERE/bin/nvmtl-boost" ]; then
+  mkdir -p "$ST/boost"
+  stage_bin "$HERE/bin/nvmtl-boost" "$ST/boost/nvmtl-boost"
+  launchctl kickstart -k system/com.nullmoth.nvmtl-boost 2>/dev/null || true
+fi
 if [ -f "$HERE/nitro-perf-ctl.sh" ]; then
   install -m 755 -o root -g wheel "$HERE/nitro-perf-ctl.sh" "$ST/nitro-perf-ctl.sh"
   ln -sf "$ST/nitro-perf-ctl.sh" /usr/local/bin/nitro-perf-ctl
@@ -140,7 +145,7 @@ cat <<'EOF' >> "$CONF"
 # --- my settings, kept on update ---
 NVMTL_GSUB_INFLIGHT=8
 NVRM_EVENT_WAIT=1
-NVRM_EVENT_WAIT_SPIN_US=120
+NVRM_EVENT_WAIT_SPIN_US=48
 NVMTL_SPVCACHE_MAX_MB=4096
 NVMTL_ANGLE_METAL=1
 NVMTL_GAME_GPU_PRIORITY=1

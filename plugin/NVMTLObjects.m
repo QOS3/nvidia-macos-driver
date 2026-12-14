@@ -3940,6 +3940,26 @@ static nvk_cmdbuf *nvmtl_hz_blit_open(NVMTLCommandBuffer *cb, id src, id dst) {
     if (cr) { static _Atomic unsigned said; if (atomic_fetch_add(&said, 1) < 4) nvlog("encoder: a fetch copy failed - the draw is skipped"); return NO; }
     return YES;
 }
+// A colour attachment that is an IOSurface's shared VRAM or a buffer-backed texture is a linear image, and NVK renders a
+// linear image through a tiled shadow copy written back only when the pass ends. A fragment shader reading that attachment
+// inside the pass ([[color(n)]]) reads the linear image directly, missing earlier draws in the pass (e.g. AppKit /
+// CoreAnimation's 4-corner rounded-rect draws reading transparent zeros instead of the window fill, knocking out 12x12
+// square corners). End and resume the pass with every attachment loaded before such a draw so the linear image is current.
+- (BOOL)nvmtlSurfaceFetchRestart {
+    if (!_begun) return NO;
+    uint32_t keep = 0;
+    for (uint32_t i = 0; i < _passSig.ncol; i++) if (_passSig.cfmts[i]) keep |= NVMTL_LOAD_COLOUR(i);
+    if (_passSig.has_depth) keep |= NVMTL_LOAD_DEPTH;
+    if (_ps && _ps->_p.has_stencil) keep |= NVMTL_LOAD_STENCIL;
+    const BOOL visibility = _visActive || _visPending;
+    [self nvmtlCloseVisibility];
+    nvmtl_vk_cmd_end_render(&_cb->_c);
+    _begun = NO; _pass.load |= keep; _load |= keep; _visPending = visibility;
+    NVMTLRenderPipelineState *resume = _ps;
+    if (resume) [self setRenderPipelineState:resume];
+    if (!_begun) { nvlog("encoder: the render pass could not RESUME before a draw that reads a linear attachment - the rest of this encoder is not drawn"); return NO; }
+    return YES;
+}
 - (void)nvmtlHzRestart:(BOOL)forceFull {
     if (forceFull) _hzFull = YES;
     if (!_begun) return;
@@ -4342,6 +4362,7 @@ static NSDictionary *nvmtl_px_sig_to_dict(uint16_t mask, const nvmtl_px_sampler_
         _lastRetainedPs = selected;
     }
     if (selected->_p.fetch_copy && _begun && ![self nvmtlFetchCopy:&selected->_p]) return NO;
+    if ((selected->_p.fetch_mask & _surfColMask) && _begun && ![self nvmtlSurfaceFetchRestart]) return NO;
     nvmtl_vk_cmd_bind_pipeline(&_cb->_c,&selected->_p);
     if (_psFnFor != _ps) {
         _psFnFor = _ps;
@@ -4388,6 +4409,7 @@ static NSDictionary *nvmtl_px_sig_to_dict(uint16_t mask, const nvmtl_px_sampler_
     if (!cb->_resources) cb->_resources = [NVMTLResSet new];
     uint32_t load = 0, w = UINT32_MAX, h = UINT32_MAX; BOOL any = NO;
     const uint32_t NL = d.renderTargetArrayLength > 1 ? (uint32_t)d.renderTargetArrayLength : 1u;
+    _surfColMask = 0;
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
         MTLRenderPassColorAttachmentDescriptor *ca = d.colorAttachments[i];
         id<MTLTexture> tx = ca.texture, rx = ca.resolveTexture;
@@ -4401,6 +4423,8 @@ static NSDictionary *nvmtl_px_sig_to_dict(uint16_t mask, const nvmtl_px_sampler_
         int ta8 = 0; uint32_t tvk = nvmtl_tex_attach_vkfmt(t, &ta8);
         if (nvmtl_vk_cmd_attachment_view_n(&cb->_c, [t nvi], 0, t->_baseLevel + (uint32_t)ca.level, t->_baseSlice + zslice, NL, tvk, ta8, &_pass.colview[i], &cw, &ch)) return NO;
         _pass.col[i] = [t nvi]; _pass.colw[i] = cw; _pass.colh[i] = ch;
+        NVMTLTexture *rootTex = t->_parent ? t->_parent : t;
+        if ([t nvi]->linear || rootTex->_vramOn || rootTex->_backBuf) _surfColMask |= 1u << i;
         if (nvmtl_hz_untracked_tex(t)) _hzAttSkip |= 1u << i;
         _pass.col_level[i] = t->_baseLevel + (uint32_t)ca.level; _pass.col_layer[i] = t->_baseSlice + zslice;
         if (_pass.col_level[i]) (t->_parent ?: t)->_mipsWritten = YES;

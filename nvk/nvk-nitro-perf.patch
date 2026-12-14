@@ -1,16 +1,17 @@
 --- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c	2026-11-23 04:20:19
 +++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c	2026-11-23 04:20:19
-@@ -223,15 +223,24 @@
+@@ -223,16 +223,32 @@
  nvkmd_nvrm_wait_block(int64_t waited_ns, unsigned n, const uint32_t *slot, const uint32_t *gen, const uint64_t *want)
  {
     static int on = -1;
-+   static int64_t spin_ns = 20000;
++   static int64_t spin_ns = 40000;
     /*: the event sleep is WindowServer's (b73: polling was 35% of its active CPU). An app waiting on its own work
      * polls: GB7 with NVRM_EVENT_WAIT=0 = 92,487 vs 90,840 sleeping (Video +4%, Photo +3.7%, Horizon +2.5%) - a wake that
 -    * arrives late, or a 2 ms timeout, is GPU idle time the app pays. NVRM_EVENT_WAIT=0/1 still forces either. */
 +    * arrives late, or a 2 ms timeout, is GPU idle time the app pays. NVRM_EVENT_WAIT=0/1 still forces either.
-+    * nitro-perf: adaptive spin-before-sleep (NVRM_EVENT_WAIT_SPIN_US, default 20 us WindowServer / 80 us apps) lets
-+    * short GPU bursts complete with zero wakeup latency while longer waits sleep on the RM event at ~0% CPU. */
++    * nitro-perf v18: adaptive pause-spin before event sleep (NVRM_EVENT_WAIT_SPIN_US, default 40 us WindowServer /
++    * 48 us apps) stays purely in userland PAUSE instructions and never drops into nvkmd_nvrm_wait_backoff's
++    * sched_yield() syscall storm at 50 us before sleeping on the RM completion event. */
     if (on < 0) {
        const char *e = nvmtl_cfg_getenv("NVRM_EVENT_WAIT");
 +      const char *pn = getprogname();
@@ -19,15 +20,22 @@
 -      else { const char *pn = getprogname(); on = pn && !strcmp(pn, "WindowServer"); }
 +      else on = is_ws;
 +      const char *sp = nvmtl_cfg_getenv("NVRM_EVENT_WAIT_SPIN_US");
-+      int64_t us = is_ws ? 20 : 80;
++      int64_t us = is_ws ? 40 : 48;
 +      if (sp && sp[0]) { long v = strtol(sp, NULL, 10); if (v >= 0 && v <= 500) us = (int64_t)v; }
 +      spin_ns = us * 1000;
     }
 -   if (on == 0 || waited_ns < 20000 || n == 0) {
-+   if (on == 0 || waited_ns < spin_ns || n == 0) {
++   if (on == 0 || n == 0) {
        nvkmd_nvrm_wait_backoff(waited_ns);
        return;
     }
++   if (waited_ns < spin_ns) {
++#if defined(__x86_64__)
++      for (int s = 0; s < 64; s++) __builtin_ia32_pause();
++#endif
++      return;
++   }
+    int fd;
 --- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
 +++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
 @@ -51,6 +51,12 @@

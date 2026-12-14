@@ -185,6 +185,14 @@ int main(void)
           r11 >= 85.0 && (r11 - r8) >= 30.0);
     CHECK("PDF replay: v11 cuts NVKMS evictions by >= 75%", e11 * 100 <= e8 * 25);
 
+    /* 5. v18 targeted partial drain sizing */
+    CHECK("drain target: enforces 32 MiB minimum floor",
+          nvrmVramPoolDrainTarget(1 * M, 4 * M) == NVRM_VRAM_POOL_PARTIAL_MIN);
+    CHECK("drain target: covers deficit + want when above floor",
+          nvrmVramPoolDrainTarget(40 * M, 16 * M) == 56 * M);
+    CHECK("drain target: uint64 overflow-safe",
+          nvrmVramPoolDrainTarget(~0ull - 1024ull, 4 * M) == ~0ull);
+
     if (gFails) {
         printf("FAILED (%d)\n", gFails);
         return 1;

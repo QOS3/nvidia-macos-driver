@@ -15,6 +15,7 @@
 #include <signal.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <mach/mach_time.h>
 #include "nvRmApi.h"
 #include "ctrl/ctrl0000/ctrl0000gpu.h"
 #include "ctrl/ctrl2080/ctrl2080perf.h"
@@ -71,6 +72,21 @@ static enum boost_setting read_setting(const char *path)
     return n > 0 ? boost_parse(buf, (size_t)n) : BOOST_UNSET;
 }
 
+static unsigned long long sleep_ticks_now(void)
+{
+    uint64_t cont = mach_continuous_time();
+    uint64_t awke = mach_absolute_time();
+    return cont > awke ? (unsigned long long)(cont - awke) : 0ull;
+}
+
+static unsigned long long sleep_detect_threshold_ticks(void)
+{
+    mach_timebase_info_data_t tb = { 1, 1 };
+    (void)mach_timebase_info(&tb);
+    if (!tb.numer) return 100000000ull;
+    return (100000000ull * (unsigned long long)tb.denom) / (unsigned long long)tb.numer;
+}
+
 int main(int argc, char **argv)
 {
     const char *path = "/Library/NullMoth/gpuboost";
@@ -86,8 +102,19 @@ int main(int argc, char **argv)
     if (argc > 1) path = argv[1];
     signal(SIGTERM, onsig); signal(SIGINT, onsig);
     if (rm_up(0)) return 2;
+    const unsigned long long sleep_min = sleep_detect_threshold_ticks();
+    unsigned long long prev_sleep = sleep_ticks_now();
     while (!gStop) {
-        enum boost_action a = boost_decide(read_setting(path), held);
+        const unsigned long long cur_sleep = sleep_ticks_now();
+        const int woke = boost_sleep_occurred(prev_sleep, cur_sleep, sleep_min);
+        if (woke) {
+            prev_sleep = cur_sleep;
+            if (held) {
+                fprintf(stderr, "nvmtl-boost: wake from sleep detected; re-applying PERF_BOOST\n");
+                held = 0;
+            }
+        }
+        enum boost_action a = boost_decide_ex(read_setting(path), held, woke);
         if (a == BOOST_HOLD && boost_send(1) == 0) held = 1;
         else if (a == BOOST_RELEASE && boost_send(0) == 0) held = 0;
         sleep(2);

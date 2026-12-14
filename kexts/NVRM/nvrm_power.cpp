@@ -27,6 +27,7 @@ extern "C" NV_STATUS nvrm_pmgr_configure_tgp(nv_state_t *nv, NvU8 enable);   // 
 extern "C" void NV_API_CALL rm_power_source_change_event(nvidia_stack_t *, NvU32);   // osapi.c: runtime AC/battery policy
 
 #define NVRM_TGP_FIRST_MS  2000u
+#define NVRM_TGP_RESUME_MS 250u
 #define NVRM_TGP_PERIOD_MS 15000u
 
 static int gTgpEnable = 1, gTgpState = -1, gTgpAc = -1, gTgpLastStatus = 0, gTgpApplies = 0;
@@ -125,7 +126,7 @@ extern "C" void nvrm_power_resume(void)
     if (!gTgpCall) return;
     gTgpState = nvrm_tgp_state_after_resume(); gTgpLastNotifiedAc = -1; gTgpFails = 0;
     OSCompareAndSwap(1, 0, &gTgpPaused);
-    nvrm_tgp_arm(NVRM_TGP_FIRST_MS);
+    nvrm_tgp_arm(NVRM_TGP_RESUME_MS);
 }
 
 extern "C" void nvrm_power_stop(void)

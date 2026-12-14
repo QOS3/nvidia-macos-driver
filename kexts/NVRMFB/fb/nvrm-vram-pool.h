@@ -20,6 +20,7 @@
 #define NVRM_VRAM_POOL_MAX_BYTES    (640ull * 1024ull * 1024ull)
 #define NVRM_VRAM_POOL_MAX_ENTRY    (32ull * 1024ull * 1024ull)
 #define NVRM_VRAM_POOL_COOLDOWN_NS  (4ull * 1000ull * 1000ull)
+#define NVRM_VRAM_POOL_PARTIAL_MIN  (32ull * 1024ull * 1024ull)
 #define NVRM_VRAM_FREE_Q_CAP        512u
 
 /*
@@ -97,6 +98,20 @@ static inline int nvrmVramPoolPickBestFit(const NVRMVramPoolSlotMeta *slots, int
     }
     if (cooldownSkipsOut) *cooldownSkipsOut = skips;
     return best;
+}
+
+/*
+ * Targeted partial drain size (in bytes) on BAR1 budget or NVKMS allocation pressure:
+ * free enough oldest pooled entries to cover `deficit + want` with a 32 MiB floor,
+ * avoiding a full 512 MiB drain stall while keeping the remainder of the pool warm.
+ */
+static inline unsigned long long nvrmVramPoolDrainTarget(unsigned long long deficit, unsigned long long want)
+{
+    unsigned long long target = deficit;
+    if (target > (~0ull) - want) target = ~0ull;
+    else target += want;
+    if (target < NVRM_VRAM_POOL_PARTIAL_MIN) target = NVRM_VRAM_POOL_PARTIAL_MIN;
+    return target;
 }
 
 #endif

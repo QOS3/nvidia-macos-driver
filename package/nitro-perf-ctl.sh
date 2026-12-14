@@ -7,9 +7,9 @@ PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin; export PATH
 cmd="${1:-status}"
 
 show_status() {
-  echo "=== nitro-perf v17 Live Telemetry ==="
+  echo "=== nitro-perf v18 Live Telemetry ==="
   echo "-- 144 Hz Micro-Stutter Profiler (NVRMFB) --"
-  sysctl -n debug.nvrmfb_frame_stats 2>/dev/null || echo "(reboot into nitro-perf v17 to activate frame profiler)"
+  sysctl -n debug.nvrmfb_frame_stats 2>/dev/null || echo "(reboot into nitro-perf v18 to activate frame profiler)"
   echo "-- Display Flip & VRAM Recycle Pool --"
   sysctl debug.nvrmfb_flip_latch_deferred debug.nvrmfb_flip_latch_waits debug.nvrmfb_flip_latch_late \
          debug.nvrmfb_flip_us_sum debug.nvrmfb_flip_n debug.nvrmfb_flip_us_max \
@@ -20,12 +20,14 @@ show_status() {
          debug.nvrm_kms_timer_fast debug.nvrm_evt_wakes debug.nvaccel_pageoff_unlocked_wait \
          debug.nvaccel_pageoff_pooled 2>/dev/null || true
   [ -x /Library/NullMoth/boost_daemon.sh ] && echo "nvmtl-boost: $(/Library/NullMoth/boost_daemon.sh status 2>/dev/null || echo unknown)"
+  [ -f /Library/NullMoth/gpuboost ] && printf "gpuboost config: %s | nvmtl-boost pid: %s\n" \
+    "$(tr '\n' ' ' </Library/NullMoth/gpuboost)" "$(pgrep -x nvmtl-boost 2>/dev/null | tr '\n' ' ' || echo stopped)"
   echo "-- Shared Shader & Ampere SASS Cache --"
   printf "aircache files: %s | spvcache files: %s | vkpcache.bin: %s\n" \
     "$(ls /Library/GPUBundles/nvmtl/aircache 2>/dev/null | wc -l | tr -d ' ')" \
     "$(ls /Library/GPUBundles/nvmtl/spvcache/*.c3.spv 2>/dev/null | wc -l | tr -d ' ')" \
     "$(ls -lh /Library/GPUBundles/nvmtl/spvcache/vkpcache.bin 2>/dev/null | awk '{print $5}' || echo missing)"
-  echo "-- Memory Pressure (8 GB RAM) --"
+  echo "-- Memory Pressure --"
   sysctl vm.swapusage 2>/dev/null || true
   memory_pressure -Q 2>/dev/null | tail -n 1 || true
 }

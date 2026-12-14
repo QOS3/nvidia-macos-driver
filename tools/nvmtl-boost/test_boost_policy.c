@@ -21,6 +21,14 @@ int main(void)
     arm("off and not held: nothing to do", boost_decide(BOOST_OFF, 0) == BOOST_KEEP);
     arm("unset never starts or stops a boost", boost_decide(BOOST_UNSET, 0) == BOOST_KEEP && boost_decide(BOOST_UNSET, 1) == BOOST_KEEP);
     arm("only a root-owned file that others cannot write is trusted", boost_file_trusted(0, 0644) && !boost_file_trusted(501, 0644) && !boost_file_trusted(0, 0666) && !boost_file_trusted(0, 0620));
+    arm("sleep detector ignores small clock skew and fires on real sleep",
+        !boost_sleep_occurred(1000, 1000, 100) && !boost_sleep_occurred(1000, 1050, 100) &&
+        !boost_sleep_occurred(1000, 900, 100) && boost_sleep_occurred(1000, 1100, 100));
+    arm("wake from sleep forces re-hold when gpuboost=1 and held",
+        boost_decide_ex(BOOST_ON, 1, 1) == BOOST_HOLD &&
+        boost_decide_ex(BOOST_OFF, 0, 1) == BOOST_KEEP &&
+        boost_decide_ex(BOOST_OFF, 1, 1) == BOOST_RELEASE &&
+        boost_decide_ex(BOOST_UNSET, 1, 1) == BOOST_KEEP);
     printf(fails ? "FAILED %d\n" : "ok\n", fails);
     return fails != 0;
 }

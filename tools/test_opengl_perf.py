@@ -32,7 +32,7 @@ fixture = r'''
 #include "nvmtl_dset_cache.h"
 ''' + macros + r'''
 #define NVMTL_E78_HAS(m,i) (!(m) || (((m)[(i)>>6] >> ((i)&63)) & 1))
-#define NVMTL_TABLES_PER_PAGE 256
+#define NVMTL_TABLES_PER_PAGE 512
 enum { NVMTL_E78_H3, E78C_SETREUSE, E78C_SETNEW };
 ''' + slots + r'''
 static nvk_buffer g_dummyBuf={.buf=(void *)1,.size=256};
@@ -100,7 +100,7 @@ int main(void) {
     }
     assert(snapshots==101 && c.dyn_out[0]==101*256);
     // Rolling to another address-table page must write a new descriptor, not reuse the old page's set.
-    c.address_count=256; table.dirty[0]=1; table.chg[0][0]=1;
+    c.address_count=512; table.dirty[0]=1; table.chg[0][0]=1;
     VkDescriptorSet rolled=nvmtl_snapshot_set_c(&c,0,&p); assert(rolled!=original && allocations==2);
     // The next pipeline reads a texel buffer where the prior one read an image.
     p.tbany=1; p.tbm[0][0]=1; p.bmask[0] |= 1ull<<NVMTL_NBUF;
@@ -142,11 +142,11 @@ int main(void) {
     nvmtl_snapshot_set_c(&c,0,&p); assert(allocations==13);
     p.gl_uniform_layout=0;
     nvmtl_snapshot_set_c(&c,0,&p); assert(allocations==14);
-    // Cycling 8 distinct textures across 40 draws reuses all 8 descriptor sets via dcache16.
+    // Cycling 24 distinct textures across 120 draws reuses all 24 descriptor sets via the 16x4 dcache.
     int before_cycle = allocations;
-    VkDescriptorSet cycle_sets[8] = {0};
+    VkDescriptorSet cycle_sets[24] = {0};
     for (unsigned round = 0; round < 5; round++) {
-        for (unsigned k = 0; k < 8; k++) {
+        for (unsigned k = 0; k < 24; k++) {
             table.s[0][NVMTL_NBUF]=(nvmtl_slot){.kind=NVMTL_SLOT_TEX,.h=(void *)(uintptr_t)(0x800000u + k * 0x100u)};
             table.dirty[0]=1; table.chg[0][0]=1ull<<NVMTL_NBUF;
             VkDescriptorSet ds = nvmtl_snapshot_set_c(&c,0,&p);
@@ -154,7 +154,7 @@ int main(void) {
             else assert(ds == cycle_sets[k]);
         }
     }
-    assert(allocations == before_cycle + 8);
+    assert(allocations == before_cycle + 24);
     // A handle that cannot be a live object is not handed on (the dummy is bound instead).
     nvmtl_slot bad={.kind=NVMTL_SLOT_BUF,.h=(void *)0xa3,.size=65536};
     assert(nvmtl_slot_checked(&bad,0,7)==NULL && nvmtl_slot_checked(&table.s[0][7],0,7)==&table.s[0][7]);

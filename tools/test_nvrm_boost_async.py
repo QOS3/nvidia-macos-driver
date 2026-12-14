@@ -75,6 +75,14 @@ def main() -> int:
 
         hdr = (root / "src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h").read_text()
         src = (root / "src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c").read_text()
+        ctx_src = (root / "src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c").read_text()
+
+        m_wait = re.search(r"nvkmd_nvrm_wait_block\([^)]*\)\s*\{(.*?)\n\}", ctx_src, re.S)
+        assert m_wait, "nvkmd_nvrm_wait_block not found"
+        wait_body = m_wait.group(1)
+        assert "if (waited_ns < spin_ns)" in wait_body and "__builtin_ia32_pause()" in wait_body, \
+            "event-wait spin must pause directly instead of calling nvkmd_nvrm_wait_backoff (sched_yield storm)"
+        print("ok   nvkmd_nvrm_wait_block pause-spins directly before event sleep (no sched_yield storm)")
 
         for field in ("boostLock", "boostCond", "boostThread", "boostWorkerInit", "boostReq"):
             assert field in hdr, f"missing {field} in nvkmd_nvrm.h"

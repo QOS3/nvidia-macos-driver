@@ -71,11 +71,14 @@ jobs:
             test_vram_park_hold.py \
             test_vram_pool.c \
             test_dset_cache.c \
+            test_dyn_state_dedup.c \
+            test_surface_fetch_restart.py \
             test_nvrm_boost_async.py \
             test_cache_stamps.py \
             test_stream_uncached.py \
             test_security_hardening.py \
             test_warn_ceiling.py
+          xcrun clang -O2 -Wall -Wextra -Werror -Itools/nvmtl-boost tools/nvmtl-boost/test_boost_policy.c -o /tmp/test_boost_policy && /tmp/test_boost_policy
       - name: Run full host test sweep (informational for pre-existing rewritten-history controls)
         continue-on-error: true
         run: python3 tools/run_all_tests.py -j 4
@@ -439,8 +442,12 @@ jobs:
           codesign -f -s - out/nvmtl-smi
           vtool -show-build out/nvmtl-smi | grep -q "minos 15.0"
           shasum -a 256 out/nvmtl-smi
+          bash tools/nvmtl-boost/build.sh "$GITHUB_WORKSPACE/mesa-nvrm" out/nvmtl-boost
+          codesign -f -s - out/nvmtl-boost
+          vtool -show-build out/nvmtl-boost | grep -q "minos 15.0"
+          shasum -a 256 out/nvmtl-boost
       - uses: actions/upload-artifact@v4
-        with: { name: nitro-nvmtl-smi, path: out/nvmtl-smi }
+        with: { name: nitro-nvmtl-smi, path: out/ }
 
   bundle:
     if: ${{ !inputs.only_plugin && !inputs.fast_v8 && !inputs.fast_v9 && !inputs.only_nvrmfb && !inputs.fast_v13 }}
@@ -458,12 +465,13 @@ jobs:
           cp incoming/nitro-nvencvt/libnvencvt.dylib bundle/userland/
           cp incoming/nitro-nvk/libvulkan_nouveau.dylib bundle/userland/
           cp incoming/nitro-nvmtl-smi/nvmtl-smi bundle/bin/
+          cp incoming/nitro-nvmtl-smi/nvmtl-boost bundle/bin/
           ditto incoming/nitro-nvrm bundle/kexts/NVRM.kext
           ditto incoming/nitro-nvaccel bundle/kexts/NVAccel.kext
           ditto incoming/nitro-nvrmfb bundle/kexts/NVRMFB.kext
           ditto incoming/nitro-nvrmagdc bundle/kexts/NVRMAGDC.kext
           cp package/install-nitro-perf.sh package/rollback-nitro-perf.sh package/merge-shared-cache.sh package/nitro-perf-ctl.sh bundle/
-          chmod 755 bundle/kexts/*.kext/Contents/MacOS/* bundle/userland/* bundle/bin/nvmtl-smi bundle/*.sh
+          chmod 755 bundle/kexts/*.kext/Contents/MacOS/* bundle/userland/* bundle/bin/* bundle/*.sh
           git rev-parse HEAD > bundle/COMMIT
           ( cd bundle && find kexts userland bin install-nitro-perf.sh rollback-nitro-perf.sh merge-shared-cache.sh nitro-perf-ctl.sh COMMIT -type f | sort | xargs shasum -a 256 > SHA256SUMS )
           cat bundle/SHA256SUMS

@@ -35,12 +35,26 @@ static inline enum boost_setting boost_parse(const char *text, size_t len)
     return v;
 }
 
+/* true when cumulative S3 sleep ticks (continuous - absolute) advanced by at least min_delta */
+static inline int boost_sleep_occurred(unsigned long long prev_sleep, unsigned long long cur_sleep,
+                                       unsigned long long min_delta)
+{
+    return cur_sleep > prev_sleep && (cur_sleep - prev_sleep) >= min_delta;
+}
+
+/* what to do given the setting, whether the request is held now, and whether the system just woke from sleep
+ * (GSP-RM reboots across S3 suspend/resume and drops any earlier PERF_BOOST hold) */
+static inline enum boost_action boost_decide_ex(enum boost_setting want, int held, int woke_from_sleep)
+{
+    if (want == BOOST_ON) return (!held || woke_from_sleep) ? BOOST_HOLD : BOOST_KEEP;
+    if (want == BOOST_OFF) return held ? BOOST_RELEASE : BOOST_KEEP;
+    return BOOST_KEEP;
+}
+
 /* what to do given the setting and whether the request is held now */
 static inline enum boost_action boost_decide(enum boost_setting want, int held)
 {
-    if (want == BOOST_ON) return held ? BOOST_KEEP : BOOST_HOLD;
-    if (want == BOOST_OFF) return held ? BOOST_RELEASE : BOOST_KEEP;
-    return BOOST_KEEP;
+    return boost_decide_ex(want, held, 0);
 }
 
 /* a file the daemon may trust: a regular file owned by root and not writable by group or others */

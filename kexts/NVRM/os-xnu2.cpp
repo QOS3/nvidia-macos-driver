@@ -1857,7 +1857,11 @@ NV_STATUS NV_API_CALL os_lock_user_pages(void *address, NvU64 page_count, void *
     const IOReturn pr = md->prepare();
     if (pr != kIOReturnSuccess) {
         md->release();
-        kprintf("NVRM-xnu: os_lock_user_pages(%p, %llu pages) prepare -> 0x%x\n", address, page_count, pr);
+        static volatile SInt64 nv_upin_fail = 0;
+        const SInt64 f = OSIncrementAtomic64(&nv_upin_fail) + 1;
+        if (f <= 4 || (f & 0xFF) == 0)
+            kprintf("NVRM-xnu: os_lock_user_pages(%p, %llu pages, %s) prepare -> 0x%x (#%lld)\n",
+                    address, page_count, write ? "rw" : "ro", pr, (long long)f);
         return NV_ERR_INVALID_ADDRESS;
     }
     nv_xnu_upin *p = (nv_xnu_upin *)kern_os_malloc(sizeof *p);

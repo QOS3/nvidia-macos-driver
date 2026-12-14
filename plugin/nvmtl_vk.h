@@ -22,12 +22,14 @@ typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int
 #include "nvmtl_live.h"
 #include "nvmtl_slots.h"
 #include "nvmtl_nvk_layout.h"
+#include "nvmtl_dyn_state.h"
 typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage;  uint32_t vfl;  uint64_t up_token;
                  void *pool; size_t poff, poollen; /* NVMTL_IMAGE_POOL: the pool block this image lives in and its reserved range */
                  size_t hz_off, hz_len;   /* placed: the image's byte range of mem, for the hazard model (0 = all of mem) */
                  void *sparse;   /* a sparse image (NVMTL_SPARSE_TEXTURES=1): its nvmtl_vk_sparse_info, freed with the image */
                  uint8_t hz_ut;   /* hazard model: 0 not yet known, 1 tracked, 2 untracked (Metal hazardTrackingMode) */
                  uint8_t a8;      /* pixel format swizzle tag (nvmtl_a8_mapping) for recycle key match */
+                 uint8_t linear;  /* 1 = linear/DRM-modifier image (shared IOSurface VRAM or buffer-backed texture) */
                  uint32_t bl_slot; } nvk_image;   /* nitro-perf v16: cached bindless heap slot for img->view (0 = unresolved) */
 #define NVMTL_NVAR 16
 #define NVMTL_NVAR_MAX 4096
@@ -131,6 +133,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  /* the encoder's depth bounds (setDepthTestMinBound:maxBound:), re-emitted when a pipeline that has them as
                     dynamic state is bound, since binding a pipeline without them leaves that state undefined */
                  uint8_t db_on; float db_lo, db_hi;
+                 nvmtl_dyn_state dyn; /* nitro-perf v18: per-CB dynamic graphics state dedup & FB reuse cache */
                  int dead; /* made after the device was lost: records nothing, submits as "device removed" (nvmtl_vk_cmd_begin) */
                } nvk_cmdbuf;
 int  nvmtl_vk_init(void);

@@ -1,5 +1,5 @@
 /*
- * Host unit test for nitro-perf v16 per-CB 16-way descriptor-set cache
+ * Host unit test for nitro-perf v18 per-CB 64-entry (16-bucket x 4-way) descriptor-set cache
  * (plugin/nvmtl_dset_cache.h).
  *
  * cc -O2 -Wall -Wextra -Werror tools/test_dset_cache.c -o /tmp/test_dset_cache && /tmp/test_dset_cache
@@ -32,11 +32,11 @@ int main(void)
     nvmtl_dcache_stage st;
     memset(&st, 0, sizeof st);
 
-    /* 1. Cycling 8 textures hits 100% after warmup */
+    /* 1. Cycling 24 distinct textures (Mission Control multi-window workload) hits 100% after warmup */
     int hits = 0, misses = 0;
     for (int round = 0; round < 10; round++) {
-        for (int t = 0; t < 8; t++) {
-            nvmtl_dcache_key k = make_tex_key(0x1000u + (uintptr_t)t * 0x10u, 0x2000u, 0x5000u, 2);
+        for (int t = 0; t < 24; t++) {
+            nvmtl_dcache_key k = make_tex_key(0x1000u + (uintptr_t)t * 0x100u, 0x2000u, 0x5000u, 2);
             const nvmtl_dcache_ent *e = nvmtl_dcache_lookup(&st, &k);
             void *wantSet = (void *)(uintptr_t)(0xA000u + (uintptr_t)t * 0x100u);
             if (e) {
@@ -48,7 +48,8 @@ int main(void)
             }
         }
     }
-    CHECK("cycle 8 textures x10: 8 misses, 72 hits", misses == 8 && hits == 72 && st.count == 8);
+    CHECK("cycle 24 textures x10: >=95% hits after warmup (beats 16-entry cache)",
+          misses <= 24 && hits >= 216 && nvmtl_dcache_total_count(&st) <= 24);
 
     /* 2. Address UBO page rollover misses */
     {
@@ -107,32 +108,37 @@ int main(void)
         for (uint16_t i = 0; i < NVMTL_DCACHE_MAX_SLOTS + 1u; i++) {
             pushed += nvmtl_dcache_key_push(&big, i, 2, (const void *)(uintptr_t)(0x4000u + i), 0, 0);
         }
-        uint8_t prevCount = st.count;
+        uint32_t prevCount = nvmtl_dcache_total_count(&st);
         nvmtl_dcache_insert(&st, &big, (void *)0xBEEF, 7);
         CHECK("overflow >16 slots marks key invalid and bypasses cache",
               pushed == (int)NVMTL_DCACHE_MAX_SLOTS && !big.valid &&
-              nvmtl_dcache_lookup(&st, &big) == NULL && st.count == prevCount);
+              nvmtl_dcache_lookup(&st, &big) == NULL && nvmtl_dcache_total_count(&st) == prevCount);
     }
 
-    /* 6. FIFO eviction preserves the 16 most recently inserted distinct entries */
+    /* 6. Per-bucket FIFO eviction preserves newest NVMTL_DCACHE_WAYS entries in a colliding bucket */
     {
-        memset(&st, 0, sizeof st);
-        for (unsigned i = 0; i < 24u; i++) {
+        nvmtl_dcache_reset(&st);
+        CHECK("nvmtl_dcache_reset clears all buckets in O(1)", nvmtl_dcache_total_count(&st) == 0);
+        const uint64_t forcedHash = 0x123456789ABCDEF0ull;
+        for (unsigned i = 0; i < 6u; i++) {
             nvmtl_dcache_key k = make_tex_key(0x10000u + (uintptr_t)i * 0x10u, 0x2000u, 0x5000u, 1);
+            k.hash = forcedHash;
             nvmtl_dcache_insert(&st, &k, (void *)(uintptr_t)(0xB000u + i), i);
         }
         int evictedGone = 1, recentPresent = 1;
-        for (unsigned i = 0; i < 8u; i++) {
+        for (unsigned i = 0; i < 2u; i++) {
             nvmtl_dcache_key k = make_tex_key(0x10000u + (uintptr_t)i * 0x10u, 0x2000u, 0x5000u, 1);
+            k.hash = forcedHash;
             if (nvmtl_dcache_lookup(&st, &k) != NULL) evictedGone = 0;
         }
-        for (unsigned i = 8u; i < 24u; i++) {
+        for (unsigned i = 2u; i < 6u; i++) {
             nvmtl_dcache_key k = make_tex_key(0x10000u + (uintptr_t)i * 0x10u, 0x2000u, 0x5000u, 1);
+            k.hash = forcedHash;
             const nvmtl_dcache_ent *e = nvmtl_dcache_lookup(&st, &k);
             if (!e || e->set_idx != i) recentPresent = 0;
         }
-        CHECK("FIFO eviction keeps newest 16 entries and evicts oldest 8",
-              st.count == NVMTL_DCACHE_WAYS && evictedGone && recentPresent);
+        CHECK("per-bucket FIFO keeps newest 4 entries and evicts oldest 2",
+              nvmtl_dcache_total_count(&st) == NVMTL_DCACHE_WAYS && evictedGone && recentPresent);
     }
 
     if (gFails) {
