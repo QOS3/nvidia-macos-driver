@@ -30,6 +30,7 @@ typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; 
                  uint8_t hz_ut;   /* hazard model: 0 not yet known, 1 tracked, 2 untracked (Metal hazardTrackingMode) */
                  uint8_t a8;      /* pixel format swizzle tag (nvmtl_a8_mapping) for recycle key match */
                  uint8_t linear;  /* 1 = linear/DRM-modifier image (shared IOSurface VRAM or buffer-backed texture) */
+                 uint8_t linear_aligned; /* 1 = 128B-aligned address & pitch (NVK nvk_rendering_linear eligible) */
                  uint32_t bl_slot; } nvk_image;   /* nitro-perf v16: cached bindless heap slot for img->view (0 = unresolved) */
 #define NVMTL_NVAR 16
 #define NVMTL_NVAR_MAX 4096
@@ -396,6 +397,21 @@ void nvmtl_vk_pipeline_try_gl_uniform(const void *vs, size_t vn, const void *fs,
                                      const nvk_rt *rt, const void *vin, uint32_t samples, nvk_pipeline *base);
 int  nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p);
 int  nvmtl_vk_fetch_copy(nvk_cmdbuf *c, const nvk_pass *ps, uint32_t mask);   /* after the pass has ended: copy the colour attachments in mask */
+int  nvmtl_vk_fbfetch_on(void);
+int  nvmtl_vk_linshadow_on(void);
+uint32_t nvmtl_vk_linshadow_begin(nvk_cmdbuf *c, nvk_pass *ps, uint32_t mask,
+                                  nvk_image *orig_col[NVMTL_NCOL], void *orig_view[NVMTL_NCOL],
+                                  uint32_t orig_level[NVMTL_NCOL], uint32_t orig_layer[NVMTL_NCOL]);
+void nvmtl_vk_linshadow_sync_out(nvk_cmdbuf *c, const nvk_pass *ps, uint32_t mask,
+                                 nvk_image *const orig_col[NVMTL_NCOL],
+                                 const uint32_t orig_level[NVMTL_NCOL], const uint32_t orig_layer[NVMTL_NCOL]);
+void nvmtl_vk_linshadow_sync_in(nvk_cmdbuf *c, const nvk_pass *ps, uint32_t mask,
+                                nvk_image *const orig_col[NVMTL_NCOL],
+                                const uint32_t orig_level[NVMTL_NCOL], const uint32_t orig_layer[NVMTL_NCOL]);
+void nvmtl_vk_linshadow_end(nvk_cmdbuf *c, nvk_pass *ps, uint32_t mask, uint32_t store_mask,
+                            nvk_image *orig_col[NVMTL_NCOL], void *orig_view[NVMTL_NCOL],
+                            const uint32_t orig_level[NVMTL_NCOL], const uint32_t orig_layer[NVMTL_NCOL],
+                            int flush);
 int  nvmtl_vk_cmd_empty_pass(nvk_cmdbuf *c, const nvk_pass *ps);
 int  nvmtl_vk_pass_kind(const nvk_pass *ps);
 void nvmtl_vk_cmd_set_stencil(nvk_cmdbuf *c, int enable, const uint32_t *front6, const uint32_t *back6);

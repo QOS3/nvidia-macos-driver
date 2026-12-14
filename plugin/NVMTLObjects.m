@@ -6,6 +6,7 @@
 
 #import <QuartzCore/QuartzCore.h>
 #include "nvmtl_format_twin.h"
+#include "nvmtl_linshadow.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
@@ -3970,6 +3971,7 @@ static nvk_cmdbuf *nvmtl_hz_blit_open(NVMTLCommandBuffer *cb, id src, id dst) {
     BOOL visibility = _visActive || _visPending;
     [self nvmtlCloseVisibility];
     nvmtl_vk_cmd_end_render(&_cb->_c);
+    if (_linShadowBegun) nvmtl_vk_linshadow_sync_out(&_cb->_c, &_pass, _linShadowActive, _linOrigCol, _linOrigLevel, _linOrigLayer);
     _begun = NO; _pass.load |= keep; _load |= keep; _visPending = visibility;
     nvmtl_vk_barrier_site(NVMTL_BARS_HAZARD_RESTART); nvmtl_vk_cmd_barrier(&_cb->_c);
     NVMTLRenderPipelineState *p = _ps;
@@ -4075,6 +4077,7 @@ static void nvmtl_tile_ignored(const char *what) { static _Atomic unsigned n; if
         BOOL visibility = _visActive || _visPending;
         [self nvmtlCloseVisibility];
         nvmtl_vk_cmd_end_render(&_cb->_c);
+        if (_linShadowBegun) nvmtl_vk_linshadow_sync_out(&_cb->_c, &_pass, _linShadowActive, _linOrigCol, _linOrigLevel, _linOrigLayer);
         _begun = NO; _visPending = visibility;
     } else if (nvmtl_vk_pass_kind(&_pass) == 2) {   // no draw yet: the pass's clears have to happen before the tile function reads the attachments
         if (nvmtl_vk_cmd_empty_pass(&_cb->_c, &_pass)) nvlog("dispatchThreadsPerTile: the pass's clears FAILED");
@@ -4093,6 +4096,7 @@ static void nvmtl_tile_ignored(const char *what) { static _Atomic unsigned n; if
     for (NSNumber *k in _tileAs) [ce setAccelerationStructure:_tileAs[k] atBufferIndex:k.unsignedLongValue];
     [ce dispatchThreadgroups:MTLSizeMake((w + tw - 1) / tw, (h + th - 1) / th, 1) threadsPerThreadgroup:threadsPerTile];
     [ce endEncoding];
+    if (_linShadowBegun) nvmtl_vk_linshadow_sync_in(&_cb->_c, &_pass, _linShadowActive, _linOrigCol, _linOrigLevel, _linOrigLayer);
     if (_ps) [self setRenderPipelineState:_ps];   // the pass resumes with the attachments loaded
     nvlog("dispatchThreadsPerTile: %ux%u area, %ux%u tiles, %lu threads per tile", w, h, tw, th, (unsigned long)(threadsPerTile.width * threadsPerTile.height));
 }
@@ -4410,6 +4414,8 @@ static NSDictionary *nvmtl_px_sig_to_dict(uint16_t mask, const nvmtl_px_sampler_
     uint32_t load = 0, w = UINT32_MAX, h = UINT32_MAX; BOOL any = NO;
     const uint32_t NL = d.renderTargetArrayLength > 1 ? (uint32_t)d.renderTargetArrayLength : 1u;
     _surfColMask = 0;
+    _linShadowMask = 0; _linShadowActive = 0; _linStoreMask = 0; _linShadowBegun = NO; _linShadowDirty = NO;
+    uint32_t linPresentMask = 0, linAlignedMask = 0, linEligibleMask = 0;
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
         MTLRenderPassColorAttachmentDescriptor *ca = d.colorAttachments[i];
         id<MTLTexture> tx = ca.texture, rx = ca.resolveTexture;
@@ -4423,8 +4429,16 @@ static NSDictionary *nvmtl_px_sig_to_dict(uint16_t mask, const nvmtl_px_sampler_
         int ta8 = 0; uint32_t tvk = nvmtl_tex_attach_vkfmt(t, &ta8);
         if (nvmtl_vk_cmd_attachment_view_n(&cb->_c, [t nvi], 0, t->_baseLevel + (uint32_t)ca.level, t->_baseSlice + zslice, NL, tvk, ta8, &_pass.colview[i], &cw, &ch)) return NO;
         _pass.col[i] = [t nvi]; _pass.colw[i] = cw; _pass.colh[i] = ch;
+        linPresentMask |= 1u << i;
+        if (ca.storeAction != MTLStoreActionDontCare) _linStoreMask |= 1u << i;
         NVMTLTexture *rootTex = t->_parent ? t->_parent : t;
         if ([t nvi]->linear || rootTex->_vramOn || rootTex->_backBuf) _surfColMask |= 1u << i;
+        if ([t nvi]->linear && [t nvi]->linear_aligned && NL == 1 && [t nvi]->samples <= 1 && [t nvi]->mtl_type == 2 &&
+            (t->_baseLevel + (uint32_t)ca.level) == 0 && (t->_baseSlice + zslice) == 0)
+            linAlignedMask |= 1u << i;
+        if ([t nvi]->samples <= 1 && NL == 1 && [t nvi]->mtl_type == 2 && [t nvi]->bw <= 1 && [t nvi]->bh <= 1 &&
+            ta8 == 0 && (!tvk || tvk == [t nvi]->fmt))
+            linEligibleMask |= 1u << i;
         if (nvmtl_hz_untracked_tex(t)) _hzAttSkip |= 1u << i;
         _pass.col_level[i] = t->_baseLevel + (uint32_t)ca.level; _pass.col_layer[i] = t->_baseSlice + zslice;
         if (_pass.col_level[i]) (t->_parent ?: t)->_mipsWritten = YES;
@@ -4504,6 +4518,14 @@ static NSDictionary *nvmtl_px_sig_to_dict(uint16_t mask, const nvmtl_px_sampler_
     if (rtW && rtW < w) w = (uint32_t)rtW;
     if (rtH && rtH < h) h = (uint32_t)rtH;
     _pass.load = _load = load; _pass.w = w; _pass.h = h; _pass.layers = NL;
+    {
+        const int hasDs = _pass.ds != NULL;
+        const int fbOn = nvmtl_vk_fbfetch_on();
+        const int lsOn = nvmtl_vk_linshadow_on();
+        const uint32_t linMask = _surfColMask;
+        _linShadowMask = nvmtl_linshadow_needed_mask(linMask, linAlignedMask, linPresentMask, linEligibleMask, hasDs, fbOn, lsOn);
+        _surfColMask = nvmtl_linshadow_fallback_mask(linMask, linAlignedMask, linPresentMask, _linShadowMask, hasDs, fbOn);
+    }
     { static uint32_t seen[16]; static unsigned nseen;
       const uint32_t shape = (uint32_t)d.colorAttachments[0].loadAction
                            | ((uint32_t)(da.texture ? da.loadAction + 1 : 0) << 4)
@@ -4653,12 +4675,18 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
     if (nvmtl_hz_mode()) nvmtl_hz_render_writes(_cb, p);
     if (!_begun) {
         if (_refused) return;
+        if (_linShadowMask && !_linShadowBegun) {
+            _linShadowActive = nvmtl_vk_linshadow_begin(&_cb->_c, &_pass, _linShadowMask, _linOrigCol, _linOrigView, _linOrigLevel, _linOrigLayer);
+            _linShadowBegun = (_linShadowActive != 0);
+            const uint32_t missed = _linShadowMask & ~_linShadowActive;
+            if (missed) _surfColMask |= missed;
+        }
         _cb->_c.hz_force_full = _hzFull; _cb->_c.hz_att_skip = _hzAttSkip;
         if (nvmtl_vk_cmd_begin_pass(&_cb->_c, &_pass, &p->_p)) {
             nvlog("encoder: begin render FAILED — nothing is recorded for this pipeline");
             if (_pass.sample_pattern.count) [self nvmtlSamplePositionError:@"sample positions: cannot begin requested render pass"];
             return; }
-        _begun = YES; [self nvmtlBeginVisibility]; _passFmt = p->_p.cfmt; _passDepth = p->_p.has_depth; _passSamples = p->_p.samples; nvmtl_vk_pipeline_sig(&p->_p, &_passSig);
+        _begun = YES; if (_linShadowBegun) _linShadowDirty = YES; [self nvmtlBeginVisibility]; _passFmt = p->_p.cfmt; _passDepth = p->_p.has_depth; _passSamples = p->_p.samples; nvmtl_vk_pipeline_sig(&p->_p, &_passSig);
         if (_resolve) { NVMTLTexture *rs = _resolve->_parent ? _resolve->_parent : _resolve; if (rs->_surf) nvmtl_surf_dirty(_cb, rs); }
         nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
         if (_hasVP) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
@@ -4973,6 +5001,12 @@ static inline void *nvmtl_tex_fast_sampleview(NVMTLTexture * __unsafe_unretained
     if (_dumpPso) { _dumpPso = NO; [self nvmtlDumpBoundFragmentBuffers]; }
     [self nvmtlCloseVisibility];
     if (_begun) nvmtl_vk_cmd_end_render(&_cb->_c);
+    if (_linShadowBegun) {
+        nvmtl_vk_linshadow_end(&_cb->_c, &_pass, _linShadowActive, _linStoreMask, _linOrigCol, _linOrigView, _linOrigLevel, _linOrigLayer, _linShadowDirty ? 1 : 0);
+        _linShadowBegun = NO;
+        _linShadowDirty = NO;
+        _linShadowActive = 0;
+    }
     nvmtl_hz_encoder_end(&_cb->_c);
     if (_visRecords.count) {
         NSMutableDictionary *groups = [NSMutableDictionary new];

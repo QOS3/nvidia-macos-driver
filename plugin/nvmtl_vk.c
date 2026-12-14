@@ -31,6 +31,7 @@
 #include "nvmtl_tex_upload.h"
 #include "nvmtl_fetch_copy.h"
 #include "nvmtl_fcopy_pool.h"
+#include "nvmtl_linshadow.h"
 #include "nvmtl_cmd_refusal.h"
 #include "nvmtl_loss.h"
 #include "nvmtl_multiview.h"
@@ -5358,6 +5359,17 @@ static int nvmtl_fbfetch_on(void)
     }
     return on;
 }
+int nvmtl_vk_fbfetch_on(void) { return nvmtl_fbfetch_on(); }
+int nvmtl_vk_linshadow_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *off = getenv("NVMTL_NO_LINSHADOW");
+        on = !(off && off[0] == '1');
+        if (!on) nvlog("vk: per-pass optimal linear render shadow OFF (NVMTL_NO_LINSHADOW=1)");
+    }
+    return on;
+}
 #define NVMTL_STENCIL_EMU_OFFSET 160u   /* the translator's native::stencil_export::STENCIL_EXPORT_PUSH_OFFSET */
 /* the translator's stencil-export lowering: a push-constant block member at offset 160 (stencil emulation, see NVMTL_SEMU_DRAW) */
 uint32_t nvmtl_spirv_stencil_emu(const void *code, size_t bytes)
@@ -5664,6 +5676,190 @@ int nvmtl_vk_fetch_copy(nvk_cmdbuf *c, const nvk_pass *ps, uint32_t mask)
         c->fcopyview[i] = e->img.view;
     }
     return 0;
+}
+static nvmtl_fcopy_entry *nvmtl_fcopy_cb_acquire(nvk_cmdbuf *c, uint32_t fmt, uint32_t bpp, uint32_t w, uint32_t h,
+                                                 void *const *used, unsigned nused)
+{
+    nvmtl_fcopy_entry *e = (nvmtl_fcopy_entry *)nvmtl_fcopy_cb_find(
+        c->fcp, c->nfcp, offsetof(nvmtl_fcopy_entry, meta), fmt, w, h, used, nused);
+    if (e) return e;
+    e = nvmtl_fcopy_get(fmt, bpp, w, h);
+    if (!e) return NULL;
+    if (c->nfcp == c->capfcp) {
+        unsigned cap = c->capfcp ? c->capfcp * 2 : 8;
+        void **g = (void **)realloc(c->fcp, cap * sizeof *g);
+        if (!g) {
+            if (e->meta.pooled) { pthread_mutex_lock(&g_fcopy_lock); e->meta.busy = 0; pthread_mutex_unlock(&g_fcopy_lock); }
+            else { nvmtl_vk_image_destroy(&e->img); free(e); }
+            return NULL;
+        }
+        c->fcp = g; c->capfcp = cap;
+    }
+    c->fcp[c->nfcp++] = e;
+    return e;
+}
+/* Per-pass optimal render shadow for linear attachments that NVK would divert to linear_tiled_shadows[].
+   Acquires one pooled optimal image per masked attachment (reusing c->fcp[]), copies linear->opt once if LOAD,
+   and swaps ps->col[i]/ps->colview[i] so the entire pass runs natively with INPUT_ATTACHMENT and zero restarts. */
+uint32_t nvmtl_vk_linshadow_begin(nvk_cmdbuf *c, nvk_pass *ps, uint32_t mask,
+                                  nvk_image *orig_col[NVMTL_NCOL], void *orig_view[NVMTL_NCOL],
+                                  uint32_t orig_level[NVMTL_NCOL], uint32_t orig_layer[NVMTL_NCOL])
+{
+    for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
+        orig_col[i] = NULL; orig_view[i] = NULL; orig_level[i] = 0; orig_layer[i] = 0;
+    }
+    if (!c || !ps || !mask || c->in_rp) return 0;
+    void *used[NVMTL_NCOL];
+    unsigned nused = 0;
+    uint32_t active = 0;
+    for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
+        if (!(mask & (1u << i))) continue;
+        nvk_image *src = ps->col[i];
+        if (!src || !src->img || src->samples > 1 || !ps->colw[i] || !ps->colh[i]) continue;
+        const uint32_t fmt = ps->colfmt[i] ? ps->colfmt[i] : src->fmt;
+        const uint32_t bpp = src->bpp ? src->bpp : 4u;
+        const uint32_t w = ps->colw[i], h = ps->colh[i];
+        nvmtl_fcopy_entry *e = nvmtl_fcopy_cb_acquire(c, fmt, bpp, w, h, used, nused);
+        if (!e || !e->img.img || !e->img.view) continue;
+        if (nused < NVMTL_NCOL) used[nused++] = e;
+        orig_col[i] = src;
+        orig_view[i] = ps->colview[i];
+        orig_level[i] = ps->col_level[i];
+        orig_layer[i] = ps->col_layer[i];
+        if (ps->load & NVMTL_LOAD_COLOUR(i)) {
+            const VkImageLayout src_old = (VkImageLayout)(src->layout ? src->layout : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            const VkImageLayout dst_old = (VkImageLayout)e->img.layout;
+            VkImageSubresourceRange sr = { VK_IMAGE_ASPECT_COLOR_BIT, orig_level[i], 1, orig_layer[i], 1 };
+            VkImageSubresourceRange dr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            VkImageMemoryBarrier pre[2] = {
+                { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                  src_old, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)src->img, sr },
+                { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+                  dst_old == VK_IMAGE_LAYOUT_UNDEFINED ? (VkAccessFlags)0 : (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT),
+                  VK_ACCESS_TRANSFER_WRITE_BIT, dst_old, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                  VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)e->img.img, dr } };
+            pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                  0, 0, NULL, 0, NULL, 2, pre);
+            VkImageCopy rg = { { VK_IMAGE_ASPECT_COLOR_BIT, orig_level[i], orig_layer[i], 1 }, { 0, 0, 0 },
+                               { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, 0, 0 }, { w, h, 1 } };
+            pvkCmdCopyImage(c->cb, (VkImage)src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            (VkImage)e->img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
+            VkImageMemoryBarrier post = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)e->img.img, dr };
+            pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                  0, 0, NULL, 0, NULL, 1, &post);
+            src->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            e->img.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        } else {
+            e->img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        }
+        ps->col[i] = &e->img;
+        ps->colview[i] = e->img.view;
+        ps->col_level[i] = 0;
+        ps->col_layer[i] = 0;
+        active |= 1u << i;
+    }
+    return active;
+}
+void nvmtl_vk_linshadow_sync_out(nvk_cmdbuf *c, const nvk_pass *ps, uint32_t mask,
+                                 nvk_image *const orig_col[NVMTL_NCOL],
+                                 const uint32_t orig_level[NVMTL_NCOL], const uint32_t orig_layer[NVMTL_NCOL])
+{
+    if (!c || !ps || !mask || c->in_rp) return;
+    for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
+        if (!(mask & (1u << i))) continue;
+        nvk_image *sh = ps->col[i];
+        nvk_image *dst = orig_col[i];
+        if (!sh || !sh->img || !dst || !dst->img || !ps->colw[i] || !ps->colh[i]) continue;
+        const VkImageLayout dst_old = (VkImageLayout)dst->layout;
+        VkImageSubresourceRange sr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        VkImageSubresourceRange dr = { VK_IMAGE_ASPECT_COLOR_BIT, orig_level[i], 1, orig_layer[i], 1 };
+        VkImageMemoryBarrier pre[2] = {
+            { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)sh->img, sr },
+            { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+              dst_old == VK_IMAGE_LAYOUT_UNDEFINED ? (VkAccessFlags)0 : (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT),
+              VK_ACCESS_TRANSFER_WRITE_BIT, dst_old, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)dst->img, dr } };
+        pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              0, 0, NULL, 0, NULL, 2, pre);
+        VkImageCopy rg = { { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, 0, 0 },
+                           { VK_IMAGE_ASPECT_COLOR_BIT, orig_level[i], orig_layer[i], 1 }, { 0, 0, 0 },
+                           { ps->colw[i], ps->colh[i], 1 } };
+        pvkCmdCopyImage(c->cb, (VkImage)sh->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        (VkImage)dst->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
+        VkImageMemoryBarrier post[2] = {
+            { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)dst->img, dr },
+            { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_READ_BIT,
+              VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)sh->img, sr } };
+        pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                              0, 0, NULL, 0, NULL, 2, post);
+        dst->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        sh->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    }
+}
+void nvmtl_vk_linshadow_sync_in(nvk_cmdbuf *c, const nvk_pass *ps, uint32_t mask,
+                                nvk_image *const orig_col[NVMTL_NCOL],
+                                const uint32_t orig_level[NVMTL_NCOL], const uint32_t orig_layer[NVMTL_NCOL])
+{
+    if (!c || !ps || !mask || c->in_rp) return;
+    for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
+        if (!(mask & (1u << i))) continue;
+        nvk_image *sh = ps->col[i];
+        nvk_image *src = orig_col[i];
+        if (!sh || !sh->img || !src || !src->img || !ps->colw[i] || !ps->colh[i]) continue;
+        const VkImageLayout src_old = (VkImageLayout)(src->layout ? src->layout : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        const VkImageLayout dst_old = (VkImageLayout)sh->layout;
+        VkImageSubresourceRange sr = { VK_IMAGE_ASPECT_COLOR_BIT, orig_level[i], 1, orig_layer[i], 1 };
+        VkImageSubresourceRange dr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        VkImageMemoryBarrier pre[2] = {
+            { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+              src_old, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)src->img, sr },
+            { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+              dst_old == VK_IMAGE_LAYOUT_UNDEFINED ? (VkAccessFlags)0 : (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT),
+              VK_ACCESS_TRANSFER_WRITE_BIT, dst_old, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)sh->img, dr } };
+        pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              0, 0, NULL, 0, NULL, 2, pre);
+        VkImageCopy rg = { { VK_IMAGE_ASPECT_COLOR_BIT, orig_level[i], orig_layer[i], 1 }, { 0, 0, 0 },
+                           { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, 0, 0 }, { ps->colw[i], ps->colh[i], 1 } };
+        pvkCmdCopyImage(c->cb, (VkImage)src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        (VkImage)sh->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
+        VkImageMemoryBarrier post = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)sh->img, dr };
+        pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                              0, 0, NULL, 0, NULL, 1, &post);
+        src->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        sh->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    }
+}
+void nvmtl_vk_linshadow_end(nvk_cmdbuf *c, nvk_pass *ps, uint32_t mask, uint32_t store_mask,
+                            nvk_image *orig_col[NVMTL_NCOL], void *orig_view[NVMTL_NCOL],
+                            const uint32_t orig_level[NVMTL_NCOL], const uint32_t orig_layer[NVMTL_NCOL],
+                            int flush)
+{
+    if (!ps || !mask) return;
+    if (flush && c && (mask & store_mask))
+        nvmtl_vk_linshadow_sync_out(c, ps, mask & store_mask, orig_col, orig_level, orig_layer);
+    for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
+        if (!(mask & (1u << i))) continue;
+        ps->col[i] = orig_col[i];
+        ps->colview[i] = orig_view[i];
+        ps->col_level[i] = orig_level[i];
+        ps->col_layer[i] = orig_layer[i];
+    }
 }
 static VkDescriptorSet nvmtl_fcopy_set_make(nvk_cmdbuf *c, uint32_t mask);
 static VkDescriptorSet nvmtl_fcopy_set(nvk_cmdbuf *c, uint32_t mask)
@@ -8927,14 +9123,27 @@ static int nvmtl_fetch_split(nvk_cmdbuf *c, uint32_t count, uint32_t instances)
     }
     return count > 3 || instances > 1;
 }
+static uint32_t nvmtl_fetch_split_step(void)
+{
+    static uint32_t step;
+    if (!step) {
+        const char *e = getenv("NVMTL_FETCH_SPLIT_STEP");
+        int v = e ? atoi(e) : 3;
+        step = (v == 6) ? 6u : 3u;
+    }
+    return step;
+}
 void nvmtl_vk_cmd_draw(nvk_cmdbuf *c, uint32_t first, uint32_t count, uint32_t instances, uint32_t baseInstance)
 {
     if (c->nobind) return;
     const uint32_t n = instances ? instances : 1;
     if (nvmtl_fetch_split(c, count, n)) {
-        for (uint32_t k = 0; k < n; k++) for (uint32_t i = 0; i + 3 <= count; i += 3) {
+        const uint32_t step = nvmtl_fetch_split_step();
+        for (uint32_t k = 0; k < n; k++) for (uint32_t i = 0; i + 3 <= count; ) {
+            const uint32_t chunk = (i + step <= count) ? step : 3u;
             if (k || i) nvmtl_fetch_barrier(c);
-            NVMTL_SEMU_DRAW(c, pvkCmdDraw(c->cb, 3, 1, first + i, baseInstance + k));
+            NVMTL_SEMU_DRAW(c, pvkCmdDraw(c->cb, chunk, 1, first + i, baseInstance + k));
+            i += chunk;
         }
         return;
     }
@@ -9020,9 +9229,12 @@ void nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, ui
     if (c->nobind) return;
     const uint32_t n = instances ? instances : 1;
     if (nvmtl_fetch_split(c, count, n)) {
-        for (uint32_t k = 0; k < n; k++) for (uint32_t i = 0; i + 3 <= count; i += 3) {
+        const uint32_t step = nvmtl_fetch_split_step();
+        for (uint32_t k = 0; k < n; k++) for (uint32_t i = 0; i + 3 <= count; ) {
+            const uint32_t chunk = (i + step <= count) ? step : 3u;
             if (k || i) nvmtl_fetch_barrier(c);
-            NVMTL_SEMU_DRAW(c, pvkCmdDrawIndexed(c->cb, 3, 1, i, baseVertex, baseInstance + k));
+            NVMTL_SEMU_DRAW(c, pvkCmdDrawIndexed(c->cb, chunk, 1, i, baseVertex, baseInstance + k));
+            i += chunk;
         }
         return;
     }
@@ -12092,6 +12304,7 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
     render = lfe.eff_render;
     memset(out, 0, sizeof *out); out->w = w; out->h = h; out->mips = 1; out->fmt = vkfmt; out->bpp = bpp;
     out->storage = storage ? 1 : 0; out->mtl_type = 2; out->layers = 1; out->linear = 1;
+    out->linear_aligned = (uint8_t)nvmtl_linshadow_is_aligned128((uint64_t)b->moff + (uint64_t)offset, row_pitch);
     VkSubresourceLayout pl = { 0, 0, (VkDeviceSize)row_pitch, 0, 0 };
     VkImageDrmFormatModifierExplicitCreateInfoEXT eci = { VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, NULL,
         0 , 1, &pl };
