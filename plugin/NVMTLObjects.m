@@ -1060,7 +1060,9 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
     return t;
 }
 @implementation NVMTLBuffer
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
 @dynamic sparseBufferTier;
+#endif
 - (IOSurfaceRef)iosurface { return NULL; }
 - (id<MTLTexture>)newTiledTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bpr {
     id<MTLTexture> t = [self newTextureWithDescriptor:d offset:offset bytesPerRow:bpr];
@@ -1496,10 +1498,12 @@ unsigned long long nvmtl_tex_objs_released(void) { return nvmtl_tex_objs_gone; }
 // sparse textures (NVMTL_SPARSE_TEXTURES=1): where the mip tail starts, how big it is, and whether unmapped tiles read as zero
 - (NSUInteger)firstMipmapInTail { const nvmtl_vk_sparse_info *si = _i.sparse; return si ? si->first_tail : 0; }
 - (NSUInteger)tailSizeInBytes { const nvmtl_vk_sparse_info *si = _i.sparse; return si ? (NSUInteger)si->tail_size : 0; }
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
 - (MTLTextureSparseTier)sparseTextureTier { const nvmtl_vk_sparse_info *si = _i.sparse; return (MTLTextureSparseTier)(si ? nvmtl_sparse_tier(si->strict) : 0u); }   // macOS 26; the build targets 15
 #pragma clang diagnostic pop
+#endif
 + (instancetype)alloc { nvmtl_tex_objs_made++; return [super alloc]; }
 - (void)setResponsibleProcess:(int)pid { static int said; if (!said++) nvlog("setResponsibleProcess: pid %d on a texture - per-process attribution is not kept; nothing to set (said once)", pid); }
 - (unsigned long long)protectionOptions { return 0; }
@@ -3309,7 +3313,10 @@ static uint64_t nvmtl_resid_pipe(id o, uint64_t *slot) {
 
 #pragma mark - pipeline state
 @implementation NVMTLRenderPipelineState
-@dynamic allocatedSize, maxTotalThreadgroupsPerMeshGrid, maxTotalThreadsPerMeshThreadgroup, maxTotalThreadsPerObjectThreadgroup, meshThreadExecutionWidth, objectThreadExecutionWidth, reflection;
+@dynamic maxTotalThreadgroupsPerMeshGrid, maxTotalThreadsPerMeshThreadgroup, maxTotalThreadsPerObjectThreadgroup, meshThreadExecutionWidth, objectThreadExecutionWidth;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+@dynamic allocatedSize, reflection;
+#endif
 - (void)dealloc { nvmtl_vk_pipeline_destroy(&_p); }
 - (id<MTLDevice>)device { return (id<MTLDevice>)gNVMTLMainDevice; }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 1024; }
@@ -6188,7 +6195,9 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
 @end
 
 @implementation NVMTLDepthStencilState
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
 @dynamic gpuResourceID;
+#endif
 - (NSString *)label { return _label; }
 - (id<MTLDevice>)device { return (id<MTLDevice>)gNVMTLMainDevice; }
 - (void)setLabel:(NSString *)l {}
@@ -6210,7 +6219,9 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
 
 #pragma mark - compute / blit
 @implementation NVMTLComputePipelineState
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
 @dynamic allocatedSize, reflection;
+#endif
 - (void)dealloc { nvmtl_vk_pipeline_destroy(&_p); }
 - (BOOL)supportIndirectCommandBuffers { return _icb; }
 - (MTLResourceID)gpuResourceID {

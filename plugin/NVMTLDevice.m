@@ -3152,10 +3152,12 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
 }
 - (BOOL)areBarycentricCoordsSupported { return YES; }
 - (BOOL)supportsPrimitiveMotionBlur { return NO; }
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
 - (NSUInteger)sizeOfCounterHeapEntry:(MTL4CounterHeapType)type { return (NSUInteger)nvmtl_heap_entry_size((int)type); }   // macOS 26; the build targets 15
 #pragma clang diagnostic pop
+#endif
 - (uint64_t)queryTimestampFrequency { return nvmtl_vk_timestamp_frequency(); }
 // Capability answers that were left to the base class. Each is a property of the Vulkan device, not a guess:
 // vertex amplification runs as multiview (NVMTL_VERTEX_AMPLIFICATION=1) up to the device's multiview view count

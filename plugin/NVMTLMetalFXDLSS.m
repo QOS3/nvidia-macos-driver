@@ -187,6 +187,7 @@ static id nvmtl_mfx_dlss_make(id descriptor, id device) {
 //   exposure, preExposure, reactiveMask, jitter, motion scale, shouldResetHistory, depthReversed as for the temporal scaler
 // Not mapped (logged once): denoiseStrengthMaskTexture and transparencyOverlayTexture (NGX takes a transparency layer as
 // separate colour, opacity and motion textures), the fence, and motion vectors that include jitter.
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
 @interface NVMTLDLSSDenoisedScaler : NSObject <MTLFXTemporalDenoisedScaler> {
     void *_feature;   // nvmtl_dlss_rr_feature, made on the first encode
     BOOL _hdr, _autoExposure, _reactiveEnabled, _hitEnabled, _notedUnmapped;
@@ -515,4 +516,10 @@ static id nvmtl_mfx_dlss_fg_make(id descriptor, id device) {
           (unsigned long)s[3], (unsigned long)s[0], (unsigned long)s[1], fromScaler ? ", sizes from the temporal scaler" : "");
     return [[NVMTLDLSSFrameInterpolator alloc] initWithDescriptor:d];
 }
+#else
+static BOOL nvmtl_mfx_dlss_rr_ready(void) { return NO; }
+static id nvmtl_mfx_dlss_rr_make(id descriptor, id device) { (void)descriptor; (void)device; return nil; }
+static BOOL nvmtl_mfx_dlss_fg_ready(void) { return NO; }
+static id nvmtl_mfx_dlss_fg_make(id descriptor, id device) { (void)descriptor; (void)device; return nil; }
+#endif
 #pragma clang diagnostic pop
