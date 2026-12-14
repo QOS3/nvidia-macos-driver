@@ -30,6 +30,7 @@
 #include "nvmtl_dlss.h"
 #include "nvmtl_tex_upload.h"
 #include "nvmtl_fetch_copy.h"
+#include "nvmtl_fcopy_pool.h"
 #include "nvmtl_cmd_refusal.h"
 #include "nvmtl_loss.h"
 #include "nvmtl_multiview.h"
@@ -5496,70 +5497,126 @@ static int nvmtl_fcopy_layout_locked(void)
     }
     return 0;
 }
-/* Copy images are pooled by format and size; a command buffer holds the ones it used until it retires, so a copy is
-   never overwritten while a draw that reads it may still run. */
-typedef struct { nvk_image img; uint32_t fmt, bpp, w, h; int busy; } nvmtl_fcopy_entry;
-static nvmtl_fcopy_entry *g_fcopy[64]; static unsigned g_nfcopy;
+/* Copy images are pooled by format and size (nvmtl_fcopy_pool.h) with a strict slot & byte cap.
+   Within one command buffer, a scratch image is reused across draws behind a FRAGMENT_SHADER -> TRANSFER barrier,
+   so a command buffer holds at most one scratch image per (fmt, w, h) per simultaneously-read attachment slot.
+   Any overflow entry that cannot fit in the bounded pool is transient (pooled = 0) and destroyed on CB retirement. */
+typedef struct { nvk_image img; nvmtl_fcopy_meta meta; } nvmtl_fcopy_entry;
+static void *g_fcopy[NVMTL_FCOPY_POOL_CAP];
+static unsigned g_nfcopy;
+static uint64_t g_fcopy_bytes;
 static pthread_mutex_t g_fcopy_lock = PTHREAD_MUTEX_INITIALIZER;
 static nvmtl_fcopy_entry *nvmtl_fcopy_get(uint32_t fmt, uint32_t bpp, uint32_t w, uint32_t h)
 {
     nvmtl_fcopy_entry *e = NULL;
     pthread_mutex_lock(&g_fcopy_lock);
-    for (unsigned k = 0; k < g_nfcopy && !e; k++)
-        if (!g_fcopy[k]->busy && g_fcopy[k]->fmt == fmt && g_fcopy[k]->w == w && g_fcopy[k]->h == h) e = g_fcopy[k];
-    if (e) e->busy = 1;
+    e = (nvmtl_fcopy_entry *)nvmtl_fcopy_pool_take_idle(g_fcopy, g_nfcopy, offsetof(nvmtl_fcopy_entry, meta), fmt, w, h);
     pthread_mutex_unlock(&g_fcopy_lock);
     if (e) return e;
     e = (nvmtl_fcopy_entry *)calloc(1, sizeof *e);
     if (!e) return NULL;
     if (nvmtl_vk_image_create_typed(w, h, fmt, bpp, 0, 1, 0, 2, 1, &e->img)) { free(e); return NULL; }
-    e->fmt = fmt; e->bpp = bpp; e->w = w; e->h = h; e->busy = 1;
+    e->meta.fmt = fmt; e->meta.bpp = bpp; e->meta.w = w; e->meta.h = h;
+    e->meta.bytes = nvmtl_fcopy_calc_bytes(w, h, bpp);
+    e->meta.busy = 1; e->meta.pooled = 0;
+    void *evicted[NVMTL_FCOPY_POOL_CAP];
+    unsigned nevicted = 0;
     pthread_mutex_lock(&g_fcopy_lock);
-    if (g_nfcopy < 64) g_fcopy[g_nfcopy++] = e;
-    else {   /* pool full: the first idle entry of another shape makes room */
-        unsigned k = 0; while (k < g_nfcopy && g_fcopy[k]->busy) k++;
-        if (k < g_nfcopy) { nvmtl_fcopy_entry *old = g_fcopy[k]; g_fcopy[k] = e; pthread_mutex_unlock(&g_fcopy_lock);
-                            nvmtl_vk_image_destroy(&old->img); free(old); pthread_mutex_lock(&g_fcopy_lock); }
-    }
+    nvmtl_fcopy_pool_insert(g_fcopy, &g_nfcopy, &g_fcopy_bytes, NVMTL_FCOPY_POOL_CAP, NVMTL_FCOPY_POOL_MAX_BYTES,
+                            offsetof(nvmtl_fcopy_entry, meta), e, evicted, &nevicted, NVMTL_FCOPY_POOL_CAP);
+    const unsigned cur_pool = g_nfcopy;
+    const uint64_t cur_bytes = g_fcopy_bytes;
     pthread_mutex_unlock(&g_fcopy_lock);
-    { static int said; if (said++ < 8) nvlog("vk: fetch copy image %ux%u format %u made (%u in the pool)", w, h, fmt, g_nfcopy); }
+    for (unsigned i = 0; i < nevicted; i++) {
+        nvmtl_fcopy_entry *old = (nvmtl_fcopy_entry *)evicted[i];
+        nvmtl_vk_image_destroy(&old->img);
+        free(old);
+    }
+    { static int said; if (said++ < 8) nvlog("vk: fetch copy image %ux%u format %u made (%u in pool, %llu MiB, %s)",
+                                             w, h, fmt, cur_pool, (unsigned long long)(cur_bytes >> 20),
+                                             e->meta.pooled ? "pooled" : "transient"); }
     return e;
 }
 static void nvmtl_fcopy_release(nvk_cmdbuf *c)
 {
-    if (!c->nfcp) return;
-    pthread_mutex_lock(&g_fcopy_lock);
-    for (unsigned i = 0; i < c->nfcp; i++) ((nvmtl_fcopy_entry *)c->fcp[i])->busy = 0;
-    pthread_mutex_unlock(&g_fcopy_lock);
-    c->nfcp = 0;
+    c->fcopy_last_set = NULL;
+    c->fcopy_last_mask = 0;
+    if (c->nfcp) {
+        nvmtl_fcopy_entry *dead[NVMTL_FCOPY_POOL_CAP * 2];
+        unsigned ndead = 0;
+        pthread_mutex_lock(&g_fcopy_lock);
+        for (unsigned i = 0; i < c->nfcp; i++) {
+            nvmtl_fcopy_entry *e = (nvmtl_fcopy_entry *)c->fcp[i];
+            if (!e) continue;
+            e->img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (e->meta.pooled) {
+                e->meta.busy = 0;
+            } else if (ndead < (unsigned)(sizeof dead / sizeof dead[0])) {
+                dead[ndead++] = e;
+            } else {
+                pthread_mutex_unlock(&g_fcopy_lock);
+                nvmtl_vk_image_destroy(&e->img);
+                free(e);
+                pthread_mutex_lock(&g_fcopy_lock);
+            }
+        }
+        pthread_mutex_unlock(&g_fcopy_lock);
+        for (unsigned i = 0; i < ndead; i++) {
+            nvmtl_vk_image_destroy(&dead[i]->img);
+            free(dead[i]);
+        }
+        c->nfcp = 0;
+    }
+    free(c->fcp);
+    c->fcp = NULL;
+    c->capfcp = 0;
 }
-/* After the pass has ended (colour attachments in TRANSFER_SRC_OPTIMAL, the pass's final layout): copy each attachment in
-   mask to a pooled image and leave the copy in SHADER_READ_ONLY_OPTIMAL and the attachment as the resumed pass expects. */
+/* After the pass has ended (colour attachments in TRANSFER_SRC_OPTIMAL, the pass's final layout): copy the active
+   scissor region of each attachment in mask into a reused CB scratch image and leave the copy in SHADER_READ_ONLY_OPTIMAL. */
 int nvmtl_vk_fetch_copy(nvk_cmdbuf *c, const nvk_pass *ps, uint32_t mask)
 {
     if (!c || !ps || c->in_rp) return -1;
+    void *used[NVMTL_NCOL];
+    unsigned nused = 0;
+    const int has_sc = (c->dyn.valid & NVMTL_DYN_SC) != 0;
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
         c->fcopyview[i] = NULL;
         if (!(mask & (1u << i))) continue;
         nvk_image *src = ps->col[i];
         if (src && src->samples > 1) return -1;
         const int stand_in = !src || !ps->colw[i] || !ps->colh[i];   /* the shader reads a colour this pass does not have */
+        if (stand_in && g_dummyImg.view) {
+            c->fcopyview[i] = g_dummyImg.view;
+            continue;
+        }
         nvk_image *ref = src ? src : ps->col[0];
         const uint32_t fmt = stand_in ? (ref ? (ps->colfmt[0] ? ps->colfmt[0] : ref->fmt) : (uint32_t)VK_FORMAT_B8G8R8A8_UNORM)
                                       : (ps->colfmt[i] ? ps->colfmt[i] : src->fmt);
-        nvmtl_fcopy_entry *e = nvmtl_fcopy_get(fmt, ref && ref->bpp ? ref->bpp : 4, stand_in ? 1u : ps->colw[i], stand_in ? 1u : ps->colh[i]);
-        if (!e) return -1;
-        if (c->nfcp == c->capfcp) {
-            unsigned cap = c->capfcp ? c->capfcp * 2 : 8;
-            void **g = (void **)realloc(c->fcp, cap * sizeof *g);
-            if (!g) { pthread_mutex_lock(&g_fcopy_lock); e->busy = 0; pthread_mutex_unlock(&g_fcopy_lock); return -1; }
-            c->fcp = g; c->capfcp = cap;
+        const uint32_t bpp = ref && ref->bpp ? ref->bpp : 4u;
+        const uint32_t w = stand_in ? 1u : ps->colw[i];
+        const uint32_t h = stand_in ? 1u : ps->colh[i];
+        nvmtl_fcopy_entry *e = (nvmtl_fcopy_entry *)nvmtl_fcopy_cb_find(
+            c->fcp, c->nfcp, offsetof(nvmtl_fcopy_entry, meta), fmt, w, h, used, nused);
+        if (!e) {
+            e = nvmtl_fcopy_get(fmt, bpp, w, h);
+            if (!e) return -1;
+            if (c->nfcp == c->capfcp) {
+                unsigned cap = c->capfcp ? c->capfcp * 2 : 8;
+                void **g = (void **)realloc(c->fcp, cap * sizeof *g);
+                if (!g) {
+                    if (e->meta.pooled) { pthread_mutex_lock(&g_fcopy_lock); e->meta.busy = 0; pthread_mutex_unlock(&g_fcopy_lock); }
+                    else { nvmtl_vk_image_destroy(&e->img); free(e); }
+                    return -1;
+                }
+                c->fcp = g; c->capfcp = cap;
+            }
+            c->fcp[c->nfcp++] = e;
         }
-        c->fcp[c->nfcp++] = e;
+        if (nused < NVMTL_NCOL) used[nused++] = e;
         VkImageSubresourceRange dr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-        if (stand_in) {   /* Metal leaves such a read undefined: a cleared 1x1 image, not a skipped draw */
+        if (stand_in) {   /* fallback only if g_dummyImg.view is unavailable */
             VkImageMemoryBarrier b0 = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)e->img.img, dr };
+                (VkImageLayout)e->img.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)e->img.img, dr };
             pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b0);
             VkClearColorValue zero; memset(&zero, 0, sizeof zero);
             pvkCmdClearColorImage(c->cb, (VkImage)e->img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &dr);
@@ -5570,32 +5627,58 @@ int nvmtl_vk_fetch_copy(nvk_cmdbuf *c, const nvk_pass *ps, uint32_t mask)
             c->fcopyview[i] = e->img.view;
             continue;
         }
-        VkImageSubresourceRange sr = { VK_IMAGE_ASPECT_COLOR_BIT, ps->col_level[i], 1, ps->col_layer[i], 1 };
-        VkImageMemoryBarrier pre[2] = {
-            { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)src->img, sr },
-            { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-              VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)e->img.img, dr } };
-        pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, pre);
-        VkImageCopy rg = { { VK_IMAGE_ASPECT_COLOR_BIT, ps->col_level[i], ps->col_layer[i], 1 }, { 0, 0, 0 },
-                           { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, 0, 0 }, { ps->colw[i], ps->colh[i], 1 } };
-        pvkCmdCopyImage(c->cb, (VkImage)src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, (VkImage)e->img.img,
-                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
-        VkImageMemoryBarrier post[2] = {
-            { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_READ_BIT,
-              VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)src->img, sr },
-            { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)e->img.img, dr } };
-        pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 2, post);
-        e->img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        nvmtl_fcopy_box box;
+        const int has_box = nvmtl_fcopy_clip_rect(w, h, has_sc, c->dyn.sc_x, c->dyn.sc_y, c->dyn.sc_w, c->dyn.sc_h, &box);
+        if (has_box) {
+            const VkImageLayout src_old = (VkImageLayout)(src->layout ? src->layout : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            const VkImageLayout dst_old = (VkImageLayout)e->img.layout;
+            VkImageSubresourceRange sr = { VK_IMAGE_ASPECT_COLOR_BIT, ps->col_level[i], 1, ps->col_layer[i], 1 };
+            VkImageMemoryBarrier pre[2] = {
+                { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                  src_old, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)src->img, sr },
+                { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+                  dst_old == VK_IMAGE_LAYOUT_UNDEFINED ? (VkAccessFlags)0 : VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                  dst_old, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)e->img.img, dr } };
+            pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                  VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, pre);
+            VkImageCopy rg = { { VK_IMAGE_ASPECT_COLOR_BIT, ps->col_level[i], ps->col_layer[i], 1 }, { box.x, box.y, 0 },
+                               { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { box.x, box.y, 0 }, { box.w, box.h, 1 } };
+            pvkCmdCopyImage(c->cb, (VkImage)src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, (VkImage)e->img.img,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
+            VkImageMemoryBarrier post[2] = {
+                { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_READ_BIT,
+                  VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)src->img, sr },
+                { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)e->img.img, dr } };
+            pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 2, post);
+            src->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            e->img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        } else if (e->img.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+                (VkImageLayout)e->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)e->img.img, dr };
+            pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+            e->img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
         c->fcopyview[i] = e->img.view;
     }
     return 0;
 }
+static VkDescriptorSet nvmtl_fcopy_set_make(nvk_cmdbuf *c, uint32_t mask);
 static VkDescriptorSet nvmtl_fcopy_set(nvk_cmdbuf *c, uint32_t mask)
+{
+    if (nvmtl_fcopy_set_cache_hit(c->fcopy_last_set, c->fcopy_last_mask, c->fcopy_last_view, mask, c->fcopyview, NVMTL_NCOL))
+        return (VkDescriptorSet)c->fcopy_last_set;
+    VkDescriptorSet set = nvmtl_fcopy_set_make(c, mask);
+    if (set) {
+        c->fcopy_last_set = (void *)set;
+        c->fcopy_last_mask = mask;
+        memcpy(c->fcopy_last_view, c->fcopyview, sizeof c->fcopyview);
+    }
+    return set;
+}
+static VkDescriptorSet nvmtl_fcopy_set_make(nvk_cmdbuf *c, uint32_t mask)
 {
     VkDescriptorSet set = VK_NULL_HANDLE; VkDescriptorPool pool = VK_NULL_HANDLE;
     pthread_mutex_lock(&g_desc_lock);
