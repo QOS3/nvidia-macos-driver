@@ -316,7 +316,7 @@ static inline unsigned nvmtl_resset_fast_idx(const void *p) {
 }
 static inline void nvmtl_retain_resource(NVMTLCommandBuffer * __unsafe_unretained cb, __unsafe_unretained id resource) {
     if (!resource || !cb) return;
-    NVMTLResSet * __unsafe_unretained rs = cb->_resources;
+    NVMTLResSet * __unsafe_unretained rs = (NVMTLResSet *)cb->_resources;
     if (__builtin_expect(rs != nil, 1)) {
         const void *p = (__bridge const void *)resource;
         const unsigned idx = nvmtl_resset_fast_idx(p);
@@ -327,8 +327,9 @@ static inline void nvmtl_retain_resource(NVMTLCommandBuffer * __unsafe_unretaine
         [rs addObject:resource];
         return;
     }
-    cb->_resources = rs = [NVMTLResSet new];
-    [rs addObject:resource];
+    NVMTLResSet *created = [NVMTLResSet new];
+    cb->_resources = created;
+    [created addObject:resource];
 }
 @interface NVMTLFunction () { @public NSString *_label; } @end
 // machine code compiled ahead of time for this function (NVMTLSass.m), nil otherwise

@@ -148,7 +148,7 @@ static inline int nvmtl_sm_bucket_lock(nvrm_surf_meta_page *pg, uint32_t b, uint
         sched_yield();
     }
     /* Bounded fallback: force-steal so a wedged process can never deadlock writers. */
-    __atomic_store_n(lk, tag, __ATOMIC_ACQUIRE);
+    __atomic_store_n(lk, tag, __ATOMIC_SEQ_CST);
     return 1;
 }
 
