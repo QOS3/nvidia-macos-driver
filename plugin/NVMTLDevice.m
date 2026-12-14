@@ -69,8 +69,12 @@ static inline int nvmtl_rel_access(const char *p, int m) { return nvmtl_rel_devp
 static inline FILE *nvmtl_rel_fopen(const char *p, const char *m) {
     if (nvmtl_rel_devpath(p)) return NULL;
     if (m[0] != 'a' && m[0] != 'w') return fopen(p, m);
-    const int fd = open(p, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | (m[0] == 'a' ? O_APPEND : O_TRUNC), 0644);
+    // no O_TRUNC here: a file that fails the check below must keep its bytes; it is truncated only once it passed
+    const int fd = open(p, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | (m[0] == 'a' ? O_APPEND : 0), 0644);
     if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid()
+        || (m[0] == 'w' && ftruncate(fd, 0) != 0)) { close(fd); return NULL; }
     FILE *f = fdopen(fd, m[0] == 'a' ? "a" : "w");
     if (!f) close(fd);
     return f;

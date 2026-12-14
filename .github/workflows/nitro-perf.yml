@@ -118,7 +118,7 @@ jobs:
 
   translator:
     if: ${{ !inputs.only_plugin && !inputs.fast_v8 && !inputs.fast_v9 && !inputs.only_nvrmfb && !inputs.fast_v13 }}
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -127,19 +127,19 @@ jobs:
         run: |
           X=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1); echo "using $X"
           sudo xcode-select -s "$X/Contents/Developer"
-          export PATH="/usr/local/bin:$HOME/.cargo/bin:$PATH"
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$PATH"
           HOMEBREW_NO_AUTO_UPDATE=1 brew install spirv-tools
           if command -v rustup >/dev/null 2>&1; then rustup target add x86_64-apple-darwin || true; fi
       - name: Run translator unit tests and build libnvmtl_translate.dylib
         run: |
-          export PATH="$HOME/.cargo/bin:$(brew --prefix spirv-tools)/bin:/usr/local/bin:$PATH"
+          export PATH="$HOME/.cargo/bin:$(brew --prefix spirv-tools)/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
           export MACOSX_DEPLOYMENT_TARGET=15.0
           cargo test --lib --manifest-path translator/translator/Cargo.toml --target-dir "$GITHUB_WORKSPACE/target-xlate"
           cargo test --lib --manifest-path translator/wrapper/Cargo.toml --target-dir "$GITHUB_WORKSPACE/target-xlate" -- --skip ca_named_checks:: --skip pixel_sampler_checks::
           CHOME="${CARGO_HOME:-$HOME/.cargo}"
           export CARGO_INCREMENTAL=0
           export CARGO_PROFILE_RELEASE_LTO=thin
-          export RUSTFLAGS="-C target-cpu=x86-64-v3 -C link-arg=-mmacosx-version-min=15.0 --remap-path-prefix=$GITHUB_WORKSPACE/translator=/src --remap-path-prefix=$GITHUB_WORKSPACE=/work --remap-path-prefix=$CHOME=/cargo --remap-path-prefix=$HOME=/build"
+          export CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS="-C target-cpu=x86-64-v3 -C link-arg=-mmacosx-version-min=15.0 --remap-path-prefix=$GITHUB_WORKSPACE/translator=/src --remap-path-prefix=$GITHUB_WORKSPACE=/work --remap-path-prefix=$CHOME=/cargo --remap-path-prefix=$HOME=/build"
           mkdir -p "$GITHUB_WORKSPACE/out"
           cargo build --release --target x86_64-apple-darwin \
             --manifest-path translator/wrapper/Cargo.toml \
@@ -150,6 +150,7 @@ jobs:
           strip -S "$D"
           install_name_tool -id @rpath/libnvmtl_translate.dylib "$D"
           codesign -f -s - "$D"
+          lipo -archs "$D" | grep -qx x86_64
           vtool -show-build "$D" | grep -q "minos 15.0"
           shasum -a 256 "$D"
       - uses: actions/upload-artifact@v4
@@ -157,7 +158,7 @@ jobs:
 
   nvk:
     if: ${{ !inputs.only_plugin && !inputs.fast_v8 && !inputs.fast_v9 && !inputs.only_nvrmfb && !inputs.fast_v13 }}
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -166,7 +167,7 @@ jobs:
         run: |
           X=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1); echo "using $X"
           sudo xcode-select -s "$X/Contents/Developer"
-          export PATH="/usr/local/bin:$HOME/.cargo/bin:$PATH"
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$PATH"
           HOMEBREW_NO_AUTO_UPDATE=1 brew install ninja glslang llvm spirv-llvm-translator cbindgen bindgen pkg-config
           python3 -m venv "$GITHUB_WORKSPACE/pyvenv"
           "$GITHUB_WORKSPACE/pyvenv/bin/pip" install --quiet --upgrade pip
@@ -195,16 +196,16 @@ jobs:
             | tar --strip-components=1 -xz -C "$GITHUB_WORKSPACE/ogkm-610"
       - name: Build nitro-perf libvulkan_nouveau.dylib
         run: |
-          export PATH="/usr/local/bin:$HOME/.cargo/bin:$PATH"
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$PATH"
           LLVM_PREFIX=$(brew --prefix llvm)
           SPIRV_PREFIX=$(brew --prefix spirv-llvm-translator)
           SDK=$(xcrun --sdk macosx --show-sdk-path)
-          export NVK_PATH="$GITHUB_WORKSPACE/pyvenv/bin:$LLVM_PREFIX/bin:$SPIRV_PREFIX/bin:$HOME/.cargo/bin:/usr/local/bin"
+          export NVK_PATH="$GITHUB_WORKSPACE/pyvenv/bin:$LLVM_PREFIX/bin:$SPIRV_PREFIX/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"
           export PKG_CONFIG_PATH="$SPIRV_PREFIX/lib/pkgconfig:$LLVM_PREFIX/lib/pkgconfig"
           export LIBCLANG_PATH="$LLVM_PREFIX/lib"
           export NVK_SYSROOT="$GITHUB_WORKSPACE/sysroot"
           export BINDGEN_EXTRA_CLANG_ARGS="-isysroot $SDK"
-          export NVK_EXTRA_PATCHES="nvk-upstream-nak nvk-loq-ada-perf nvk-nitro-perf"
+          export NVK_EXTRA_PATCHES="nvk-upstream-nak nvk-loq-ada-perf nvk-nak-late-split nvk-nitro-perf"
           export NVK_CPU_ARCH="x86-64-v3"
           export NVK_JOBS=4
           if ! bash build/build_nvk.sh "$GITHUB_WORKSPACE/mesa" "$GITHUB_WORKSPACE/ogkm-610" "$GITHUB_WORKSPACE/out" 3.0; then
@@ -216,6 +217,7 @@ jobs:
           D="$GITHUB_WORKSPACE/out/libvulkan_nouveau.dylib"
           codesign -f -s - "$D"
           otool -L "$D" | grep -qE '/usr/local/|/opt/homebrew/' && { echo "STOP: Homebrew dep"; exit 5; } || true
+          lipo -archs "$D" | grep -qx x86_64
           vtool -show-build "$D" | grep -q "minos 15.0"
           shasum -a 256 "$D"
       - uses: actions/upload-artifact@v4
