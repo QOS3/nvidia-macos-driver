@@ -119,7 +119,9 @@ static inline const nvmtl_app_profile *nvmtl_app_profile_for(const char *exe, co
    Battery mode keeps event-wait ON, lets NVK's battery policy drop PERF_BOOST, and leaves default TSG timeslice.
    NVMTL_SHARED_VRAM=1 is excluded (readback+hash regressed Metal -10.8k and OpenCL -6.9k). NVMTL_NO_ORDER_BARRIER=1
    removes the Cyberpunk render-pass ordering barrier so Ampere/Ada QMDv3 Dependent-QMD chaining (NVMTL_GDQ) links ~93% of
-   compute barriers in hardware. NVMTL_NO_RES2=1 avoids sparse VM binds on >=1 MiB Private buffers.
+   compute barriers in hardware. NVMTL_NO_SPARSE_BUF=1 avoids sparse VM binds on >=1 MiB Private buffers without disabling
+   res2 LRU texture residency or collapsing recommendedMaxWorkingSetSize/maxBufferLength to the 1024/768 MiB floor on 4 GB
+   cards (e.g. DaVinci Resolve GPUDetect, Blender, and games).
    Interactive 3D/game workloads use a 4 ms AC TSG timeslice (inside a 6.94 ms 144 Hz frame) so WindowServer never starves,
    while headless CLI benchmarks keep 8 ms for maximum throughput. */
 static const nvmtl_app_knob nvmtl_perf_compute_knobs[] = {
@@ -128,7 +130,7 @@ static const nvmtl_app_knob nvmtl_perf_compute_knobs[] = {
     { "NVMTL_IMAGE_POOL", "1" },
     { "NVMTL_PRETRANSLATE", "1" },
     { "NVMTL_NO_ORDER_BARRIER", "1" },
-    { "NVMTL_NO_RES2", "1" },
+    { "NVMTL_NO_SPARSE_BUF", "1" },
     { "NVRM_EVENT_WAIT", "0" },
     { "NVRM_610_BOOST", "hold" },
     { "NVRM_TSG_TIMESLICE_US", "8000" },
@@ -139,7 +141,7 @@ static const nvmtl_app_knob nvmtl_perf_interactive_knobs[] = {
     { "NVMTL_IMAGE_POOL", "1" },
     { "NVMTL_PRETRANSLATE", "1" },
     { "NVMTL_NO_ORDER_BARRIER", "1" },
-    { "NVMTL_NO_RES2", "1" },
+    { "NVMTL_NO_SPARSE_BUF", "1" },
     { "NVRM_EVENT_WAIT", "0" },
     { "NVRM_610_BOOST", "hold" },
     { "NVRM_TSG_TIMESLICE_US", "4000" },

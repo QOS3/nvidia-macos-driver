@@ -250,6 +250,22 @@ int main(int argc, char **argv)
       char tiny[3];
       arm("conf: a value that does not fit is refused, not cut", !nvmtl_conf_line_value("NVMTL_OS_VERSION=27.0.0\n", "NVMTL_OS_VERSION", tiny, sizeof tiny)); }
 
+    { /* perf compute/interactive profiles must disable sparse buffer VM binds via NVMTL_NO_SPARSE_BUF=1
+         without setting NVMTL_NO_RES2=1 (which collapses recommendedMaxWorkingSetSize to 1024 MB on 4 GB cards). */
+      int c_sparse = 0, c_nores2 = 0, i_sparse = 0, i_nores2 = 0;
+      for (size_t i = 0; i < sizeof nvmtl_perf_compute_knobs / sizeof nvmtl_perf_compute_knobs[0]; i++) {
+          if (!strcmp(nvmtl_perf_compute_knobs[i].key, "NVMTL_NO_SPARSE_BUF") && !strcmp(nvmtl_perf_compute_knobs[i].value, "1")) c_sparse = 1;
+          if (!strcmp(nvmtl_perf_compute_knobs[i].key, "NVMTL_NO_RES2")) c_nores2 = 1;
+      }
+      for (size_t i = 0; i < sizeof nvmtl_perf_interactive_knobs / sizeof nvmtl_perf_interactive_knobs[0]; i++) {
+          if (!strcmp(nvmtl_perf_interactive_knobs[i].key, "NVMTL_NO_SPARSE_BUF") && !strcmp(nvmtl_perf_interactive_knobs[i].value, "1")) i_sparse = 1;
+          if (!strcmp(nvmtl_perf_interactive_knobs[i].key, "NVMTL_NO_RES2")) i_nores2 = 1;
+      }
+      arm("perf profiles avoid sparse buffer binds without disabling res2 working-set reporting",
+          c_sparse && !c_nores2 && i_sparse && !i_nores2);
+      arm("DaVinci Resolve matches interactive perf profile (kind 2)",
+          nvmtl_perf_app_match_kind("Resolve", "com.blackmagic-design.DaVinciResolve", 0, NULL, NULL) == 2); }
+
     printf("%s: %d failed\n", fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;
 }

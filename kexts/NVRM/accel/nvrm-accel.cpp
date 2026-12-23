@@ -359,6 +359,7 @@ public:
     NVRMUtilization     fUtil = {};
     uint64_t            fUtilUpdated = 0;
     bool                fUtilValid = false;
+    bool                fVramPublished = false;
     IONotifier *fFBNote = nullptr;
     IONotifier *fIntelNote = nullptr;
     IONotifier *fGopNote = nullptr;     // NMGopFB: an AMD integrated GPU's panel, published as head 4 with the hybrid switch on
@@ -829,6 +830,7 @@ public:
         ALOG("enableAccelerator() from %s (call #%u)", why, gAccel->fEnableCount);
         gAccel->setProperty("NVAccelEnabledFrom", why);
         gAccel->setProperty("NVAccelEnableCount", gAccel->fEnableCount, 32);
+        gAccel->publishVramProperties();
     }
     unsigned fEnableCount = 0;
     unsigned fUcLogged = 0;
@@ -929,6 +931,7 @@ public:
                    "IOService::attach starts sleeping)", n, (unsigned)NV_CARRIERS); }
             enableFromHook("start");
             fPCI = OSDynamicCast(IOPCIDevice, provider);
+            publishVramProperties();
             startTemperature();
             startUtilization();
             ALOG("display machine framebuffer count after the family sweep = %u", fDM ? fDM->getFramebufferCount() : 0xFFFFFFFFu);
@@ -1123,9 +1126,36 @@ public:
         IOLockUnlock(fUtilLock);
     }
 
+    // Mirror VRAM,totalMB / VRAM,totalsize from the PCI device onto the IOAccelerator node.
+    // Apple's AMD/NVIDIA accelerators expose VRAM,totalMB directly on IOAccelerator, and tools
+    // such as DaVinci Resolve's GPUDetect read VRAM,totalMB from the IOAccelerator child rather
+    // than its IOPCIDevice parent. NVRM publishes these on fPCI once GSP-RM boots, which can
+    // happen after NVAccel::start(), so publishStatistics() retries cheaply until both land.
+    void publishVramProperties() {
+        if (fVramPublished || !fPCI) return;
+        bool haveMb = getProperty("VRAM,totalMB") != nullptr;
+        bool haveSz = getProperty("VRAM,totalsize") != nullptr;
+        if (!haveMb) {
+            if (OSObject *mb = fPCI->copyProperty("VRAM,totalMB")) {
+                setProperty("VRAM,totalMB", mb);
+                mb->release();
+                haveMb = true;
+            }
+        }
+        if (!haveSz) {
+            if (OSObject *sz = fPCI->copyProperty("VRAM,totalsize")) {
+                setProperty("VRAM,totalsize", sz);
+                sz->release();
+                haveSz = true;
+            }
+        }
+        if (haveMb && haveSz) fVramPublished = true;
+    }
+
     // Read-copy-modify-write: the family keeps 70-odd keys in this dictionary and replaces it
     // wholesale every 0.25-2 s, so the copy is taken from whatever is in it at this moment.
     void publishStatistics() {
+        publishVramProperties();
         OSObject *property = copyProperty("PerformanceStatistics");
         OSDictionary *cur = OSDynamicCast(OSDictionary, property);
         OSDictionary *d = cur ? OSDynamicCast(OSDictionary, cur->copyCollection()) : nullptr;
